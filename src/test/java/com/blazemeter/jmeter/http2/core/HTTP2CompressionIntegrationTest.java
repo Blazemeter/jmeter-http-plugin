@@ -380,11 +380,22 @@ public class HTTP2CompressionIntegrationTest extends HTTP2TestBase {
     return target.getClass().getMethod(name, types).invoke(target, args);
   }
 
+  /**
+   * The protocol variant the client would use for {@code uri}, started the way a request starts
+   * it: variants start on first use, and this test sends on the selected one directly.
+   */
   private Object selectHttpClientForUri(Object clientInstance, URI uri) throws Exception {
     java.lang.reflect.Method method = clientInstance.getClass()
         .getDeclaredMethod("selectHttpClient", URI.class);
     method.setAccessible(true);
-    return method.invoke(clientInstance, uri);
+    Object selected = method.invoke(clientInstance, uri);
+    for (java.lang.reflect.Method candidate : clientInstance.getClass().getDeclaredMethods()) {
+      if ("startedOrFail".equals(candidate.getName())) {
+        candidate.setAccessible(true);
+        return candidate.invoke(clientInstance, selected);
+      }
+    }
+    return selected;
   }
 
   private void disableDecoder(Object httpClient, String encoding) throws Exception {

@@ -15,6 +15,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import org.apache.http.conn.DnsResolver;
 import org.apache.jmeter.protocol.http.control.DNSCacheManager;
 import org.apache.jmeter.protocol.http.sampler.HTTPSampleResult;
+import org.apache.jmeter.util.JMeterUtils;
 import org.eclipse.jetty.client.HttpClient;
 import org.eclipse.jetty.server.ServerConnector;
 import org.eclipse.jetty.util.SocketAddressResolver;
@@ -41,6 +42,7 @@ public class HTTP2JettyClientDnsCacheManagerTest extends HTTP2TestBase {
       "httpClientH2cUpgrade"
   };
   private static final String STATIC_HOST = "jmeter.example.org";
+  private static final String LAZY_CLIENT_START = "httpJettyClient.lazyClientStart";
 
   private TeardownableServer server;
   private HTTP2JettyClient client;
@@ -66,14 +68,32 @@ public class HTTP2JettyClientDnsCacheManagerTest extends HTTP2TestBase {
     }
   }
 
+  /**
+   * Jetty installs its default resolver when a client starts, so this needs every protocol variant
+   * started: eager start, which starts them through the same routine a request uses on first use.
+   */
   @Test
   public void keepsJettyDefaultResolverWhenThePlanHasNoDnsCacheManager() throws Exception {
-    client = new HTTP2JettyClient(false, "dns-default-test");
+    String lazyStart = JMeterUtils.getProperty(LAZY_CLIENT_START);
+    JMeterUtils.setProperty(LAZY_CLIENT_START, "false");
+    try {
+      client = new HTTP2JettyClient(false, "dns-default-test");
+    } finally {
+      restoreProperty(LAZY_CLIENT_START, lazyStart);
+    }
     client.start();
 
     for (HttpClient protocolClient : protocolClients(client)) {
       assertThat(protocolClient.getSocketAddressResolver())
           .isInstanceOf(SocketAddressResolver.Async.class);
+    }
+  }
+
+  private static void restoreProperty(String key, String value) {
+    if (value == null) {
+      JMeterUtils.getJMeterProperties().remove(key);
+    } else {
+      JMeterUtils.setProperty(key, value);
     }
   }
 
