@@ -405,14 +405,17 @@ The diagnostic switches are **not** in this table: `blazemeter.http.lowLevelLog`
 | **blazemeter.http.proxy_enabled** | When **`true`**, the HTTP(S) Test Script Recorder creates **`bzm - HTTP Sampler`** instead of stock **HTTP Request** (legacy `HTTP2Sampler.proxy_enabled` accepted) | true |
 | **blazemeter.http.maxBufferSize** | Max bytes stored in sample response data (`<=0` / unset default path = no truncation). Overrides JMeter store limit when set | -1 |
 | **blazemeter.http.minThreads** | Minimum number of threads per HTTP client | 1 |
-| **blazemeter.http.maxThreads** | Maximum number of threads per HTTP client | 5 |
+| **blazemeter.http.maxThreads** | Maximum number of worker threads: of the shared pool, or of each HTTP client's pool when **`blazemeter.http.sharedThreadPool`** is `false` | 500 (shared pool), 5 (pool per client) |
 | **blazemeter.http.maxRequestsQueuedPerDestination** | Maximum number of requests that may be queued to a destination | 32767 |
 | **blazemeter.http.maxConnectionsPerDestination** | Sets the maximum number of connections to open to each destination | 100 |
 | **blazemeter.http.byteBufferPoolFactor** | Factor applied when allocating buffers for the HTTP client | 4 |
 | **blazemeter.http.byteBufferPoolMaxHeapMemory** | Max heap memory, in bytes, the HTTP client's buffer pool may retain. `-1` means unlimited, and `0` selects Jetty's own heuristic of max heap / 8 | 67108864 |
 | **blazemeter.http.byteBufferPoolMaxDirectMemory** | Max direct memory, in bytes, the HTTP client's buffer pool may retain. `-1` means unlimited, and `0` selects Jetty's own heuristic of max heap / 8 | 67108864 |
 | **blazemeter.http.strictEventOrdering** | Force request events ordering | false |
-| **blazemeter.http.sharedThreadPool** | Use a shared thread pool across HTTP clients | false |
+| **blazemeter.http.sharedThreadPool** | Use one thread pool for every HTTP client instead of a pool per client. Each running client holds one selector thread on it, on top of **`blazemeter.http.maxThreads`** worker threads (500 when not set); threads are created on demand and released when idle. Set to **`false`** for a pool per client | true |
+| **blazemeter.http.lazyClientStart** | Start each protocol variant of a client (HTTP/3-capable, HTTP/2 + HTTP/1.1, HTTP/1.1-only, h2c, h2c upgrade) the first time a request needs it, instead of all five when the client is created. Plain HTTPS traffic only starts one | true |
+| **blazemeter.http.sharedScheduler** | Use one timer thread for the connect, idle and request timeouts of every client, instead of one per protocol variant of each client | true |
+| **blazemeter.http.clientIdleEvictionMs** | A client is kept per JMeter thread and target origin. When a thread has not used one of its clients for this long, it stops it and builds it again if it returns to that origin, so long runs that keep reaching new origins do not keep every client until the thread ends. A client with a request still in flight is never evicted. `0` disables eviction; unset uses **`blazemeter.http.idleTimeout`** | idleTimeout |
 | **blazemeter.http.idleTimeout** | Max time, in milliseconds, a connection can be idle | 60000 |
 | **blazemeter.http.removeIdleDestinations** | When **`false`**, disables destination idle timeout (client keeps destinations without expiring them due to idleness) | true |
 | **blazemeter.http.auth.preemptive** | Use of Basic preemptive authentication results | false |
