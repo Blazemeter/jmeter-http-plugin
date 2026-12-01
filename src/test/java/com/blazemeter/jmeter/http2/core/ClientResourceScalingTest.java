@@ -481,6 +481,72 @@ public class ClientResourceScalingTest extends HTTP2TestBase {
         .isZero();
   }
 
+  /**
+   * One reaper stops the clients every JMeter thread evicts. When it falls behind, the stops
+   * waiting for it stay at a limit: past it, the thread that evicts a client stops it itself, so
+   * clients that are evicted but still running cannot pile up. A busy reaper and a limit of one
+   * stand in for a reaper that cannot keep up.
+   */
+  @Test
+  public void evictedClientsWaitingToStopNeverPassTheLimit() throws Exception {
+    // Off while the clients are built: building one, with its TLS handshake, can take longer than
+    // the period, and the next build would already evict the previous one.
+    JMeterUtils.setProperty(EVICTION, "0");
+    HTTP2Sampler first = httpsSampler(startHttp2Server());
+    HTTP2Sampler second = httpsSampler(startHttp2Server());
+    HTTP2Sampler third = httpsSampler(startHttp2Server());
+    assertSuccessful(first.sample());
+    assertSuccessful(second.sample());
+    assertSuccessful(third.sample());
+    List<HTTP2JettyClient> idle = new ArrayList<>(threadClients());
+    CountDownLatch reaperBusy = new CountDownLatch(1);
+    CountDownLatch releaseReaper = new CountDownLatch(1);
+    clientReaper().execute(() -> {
+      reaperBusy.countDown();
+      try {
+        releaseReaper.await(AWAIT_MILLIS, TimeUnit.MILLISECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    });
+    int savedMax = pendingStopsLimit(1);
+    try {
+      assertThat(reaperBusy.await(AWAIT_MILLIS, TimeUnit.MILLISECONDS)).isTrue();
+      JMeterUtils.setProperty(EVICTION, "100");
+      Thread.sleep(250);
+      assertSuccessful(third.sample());
+
+      List<HTTP2JettyClient> evicted = new ArrayList<>(idle);
+      evicted.removeAll(threadClients());
+      assertThat(evicted).as("the first and second origins' clients, unused past the period")
+          .hasSize(2);
+      assertThat(evicted.stream().filter(c -> c.getStartedClientCount() == 0).count())
+          .as("one stopped by the thread that evicted it, past the limit of one waiting stop")
+          .isEqualTo(1);
+      assertThat(pendingEvictedClientStops()).as("stops waiting for the busy reaper").isEqualTo(1);
+    } finally {
+      pendingStopsLimit(savedMax);
+      releaseReaper.countDown();
+    }
+    awaitEvictedClientsStopped();
+    assertThat(pendingEvictedClientStops()).isZero();
+  }
+
+  private static int pendingStopsLimit(int max) throws Exception {
+    Field field = HTTP2Sampler.class.getDeclaredField("maxPendingEvictedClientStops");
+    field.setAccessible(true);
+    int previous = field.getInt(null);
+    field.setInt(null, max);
+    return previous;
+  }
+
+  private static int pendingEvictedClientStops() throws Exception {
+    java.lang.reflect.Method pending =
+        HTTP2Sampler.class.getDeclaredMethod("getPendingEvictedClientStops");
+    pending.setAccessible(true);
+    return (Integer) pending.invoke(null);
+  }
+
   private static java.util.concurrent.ExecutorService clientReaper() throws Exception {
     Field field = HTTP2Sampler.class.getDeclaredField("CLIENT_REAPER");
     field.setAccessible(true);

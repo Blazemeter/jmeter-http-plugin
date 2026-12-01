@@ -121,6 +121,13 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
    * created on demand and released when idle.
    */
   private static final ThreadPoolExecutor CLIENT_REAPER = newClientReaper();
+  /** Stops of evicted clients handed to the reaper and not finished yet. */
+  private static final java.util.concurrent.atomic.AtomicInteger PENDING_EVICTED_CLIENT_STOPS =
+      new java.util.concurrent.atomic.AtomicInteger();
+  private static final int DEFAULT_MAX_PENDING_EVICTED_CLIENT_STOPS = 64;
+  /** See {@link #reapEvictedClient}; changed only by tests. */
+  private static volatile int maxPendingEvictedClientStops =
+      DEFAULT_MAX_PENDING_EVICTED_CLIENT_STOPS;
   /** How long the end of a test waits for the reaper to stop the clients evicted before it. */
   private static final long EVICTED_CLIENTS_STOP_TIMEOUT_MS = 30000;
   private static final long NO_TEST_END_WAIT_DEADLINE = Long.MIN_VALUE;
@@ -1340,8 +1347,41 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
       candidate.retire();
       LOG.debug("Evicting BlazeMeter HTTP client for {} after {} ms unused",
           entry.getKey().target, candidate.getIdleMillis());
-      CLIENT_REAPER.execute(() -> stopEvictedClient(candidate));
+      reapEvictedClient(candidate);
     }
+  }
+
+  /**
+   * Hands an evicted client to the reaper, or stops it on this thread when the reaper already has
+   * {@link #maxPendingEvictedClientStops} stops waiting. One reaper serves every JMeter thread:
+   * when clients are evicted faster than it stops them, its queue would keep growing, each queued
+   * client still running with its selectors and buffers. Past the limit, the thread that evicts
+   * pays the stop itself, before its own request, so the clients waiting to be stopped never pass
+   * the limit.
+   */
+  private static void reapEvictedClient(HTTP2JettyClient client) {
+    if (PENDING_EVICTED_CLIENT_STOPS.incrementAndGet() > maxPendingEvictedClientStops) {
+      PENDING_EVICTED_CLIENT_STOPS.decrementAndGet();
+      stopEvictedClient(client);
+      return;
+    }
+    try {
+      CLIENT_REAPER.execute(() -> {
+        try {
+          stopEvictedClient(client);
+        } finally {
+          PENDING_EVICTED_CLIENT_STOPS.decrementAndGet();
+        }
+      });
+    } catch (RuntimeException e) {
+      PENDING_EVICTED_CLIENT_STOPS.decrementAndGet();
+      stopEvictedClient(client);
+    }
+  }
+
+  @VisibleForTesting
+  static int getPendingEvictedClientStops() {
+    return PENDING_EVICTED_CLIENT_STOPS.get();
   }
 
   private static void stopEvictedClient(HTTP2JettyClient client) {
