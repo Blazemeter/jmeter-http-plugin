@@ -595,6 +595,13 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
       return buildErrorResult(e, resolveErrorResult(preparedResult, url, method),
           collectedListener, collectionStartNanos,
           sentAgainSince(collectionStartNanos, sentBeforeCollection));
+    } finally {
+      // The use counts until the turn ends, not only from when it began: a sample longer than the
+      // eviction period would otherwise leave a client it just used looking idle since the start,
+      // and the next sweep would evict it with its connections still warm.
+      if (sampleClient != null) {
+        sampleClient.markUsed();
+      }
     }
   }
 

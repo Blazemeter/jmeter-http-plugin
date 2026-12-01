@@ -521,6 +521,50 @@ public class ClientResourceScalingTest extends HTTP2TestBase {
   }
 
   /**
+   * A sample counts as using its client until it ends, not only from when it began. A sample
+   * longer than the eviction period would otherwise leave its client looking idle since the start,
+   * and the thread's next sample, to another origin, would evict a client it had just used.
+   */
+  @Test
+  public void aSampleLongerThanTheEvictionPeriodLeavesItsClientInUse() throws Exception {
+    JMeterUtils.setProperty(EVICTION, "300");
+    HTTP2Sampler other = httpsSampler(startHttp2Server());
+    assertSuccessful(other.sample());
+    HTTP2JettyClient otherClient = onlyClientOf();
+    CountDownLatch requestArrived = new CountDownLatch(1);
+    List<Callback> heldResponses = new ArrayList<>();
+    int port = startHeldResponseServer(requestArrived, heldResponses);
+    HTTP2Sampler slow = new HTTP2Sampler();
+    slow.setMethod(HTTPConstants.GET);
+    slow.setProtocol("http");
+    slow.setDomain("localhost");
+    slow.setPort(port);
+    slow.setPath("/held");
+    slow.setResponseTimeout(String.valueOf(AWAIT_MILLIS));
+    samplers.add(slow);
+    // Answers 450 ms after the request arrives, past the 300 ms period.
+    CompletableFuture<Void> answer = CompletableFuture.runAsync(() -> {
+      try {
+        assertThat(requestArrived.await(AWAIT_MILLIS, TimeUnit.MILLISECONDS)).isTrue();
+        Thread.sleep(450);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      synchronized (heldResponses) {
+        heldResponses.forEach(Callback::succeeded);
+      }
+    });
+
+    assertSuccessful(slow.sample());
+    answer.get(AWAIT_MILLIS, TimeUnit.MILLISECONDS);
+    HTTP2JettyClient slowClient = threadClients().stream().filter(c -> c != otherClient)
+        .findFirst().orElseThrow(IllegalStateException::new);
+    assertSuccessful(other.sample());
+
+    assertThat(threadClients()).as("its client was in use until a moment ago").contains(slowClient);
+  }
+
+  /**
    * Eviction takes a client out of its thread's cache and hands its stop to another thread. From
    * that moment it reads as stopped, and nothing - a retry still running on a Jetty thread - can
    * start one of its protocol variants, which the stop could miss and nobody would stop again.
