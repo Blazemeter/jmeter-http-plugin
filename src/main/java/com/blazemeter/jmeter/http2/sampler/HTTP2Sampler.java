@@ -103,12 +103,16 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
   private static final long DEFAULT_CONNECTION_IDLE_TIMEOUT_MS = 60000;
   /** Upper bound between two idle sweeps of the same thread's clients. */
   private static final long MAX_EVICTION_SWEEP_INTERVAL_MS = 5000;
+  /** {@link #LAST_EVICTION_SWEEP} of a thread that has not swept yet. */
+  private static final long NEVER_SWEPT = Long.MIN_VALUE;
   /**
    * When each thread last swept its clients, in {@code System.nanoTime()} terms. The last sweep,
-   * not the next one, so a change of the eviction period applies on the very next sample.
+   * not the next one, so a change of the eviction period applies on the very next sample. Starts
+   * as {@link #NEVER_SWEPT}, not as the time of the first read: the first read is the first sweep a
+   * thread is due, often with clients already idle past the period, and it must not be skipped.
    */
   private static final ThreadLocal<long[]> LAST_EVICTION_SWEEP =
-      ThreadLocal.withInitial(() -> new long[] {System.nanoTime()});
+      ThreadLocal.withInitial(() -> new long[] {NEVER_SWEPT});
   /**
    * Stops evicted clients off the JMeter thread, so a sweep never adds a client's shutdown (its
    * selector closing, its connections being torn down) to the sample being taken. One daemon thread
@@ -455,7 +459,7 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
     // The client this turn sends or collects with, kept for the fallback in the catch below.
     HTTP2JettyClient sampleClient = null;
     try {
-      HTTP2JettyClient client = collectingAsync() ? this.asyncClient : clientFactory.call();
+      HTTP2JettyClient client = clientForThisTurn();
       sampleClient = client;
       LOG.trace("=== Client obtained, proceeding with request ===");
       this.maxBufferSize = client.getMaxBufferSize();
@@ -651,6 +655,20 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
     }
   }
 
+  /**
+   * The client this turn sends or collects with. A collecting turn uses the client that sent the
+   * exchange and, since that skips {@link #getClient()}, records the use itself: otherwise the
+   * client's last use would still be the dispatch, and a request plus its wait for collection that
+   * outlast the eviction period would get a client that was just used evicted on the next sweep.
+   */
+  private HTTP2JettyClient clientForThisTurn() throws Exception {
+    if (collectingAsync()) {
+      this.asyncClient.markUsed();
+      return this.asyncClient;
+    }
+    return clientFactory.call();
+  }
+
   protected Request sampleAsync(HTTPSampleResult result, HTTP2FutureResponseListener listener)
       throws Exception {
 
@@ -663,7 +681,7 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
                                                 boolean areFollowingRedirect,
                                                 int depth, HTTP2FutureResponseListener listener)
       throws Exception {
-    HTTP2JettyClient client = collectingAsync() ? this.asyncClient : clientFactory.call();
+    HTTP2JettyClient client = clientForThisTurn();
     return client.sampleFromListener(this, result, areFollowingRedirect,
         depth, listener);
   }
@@ -1282,7 +1300,7 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
     long now = System.nanoTime();
     long sweepIntervalNanos = TimeUnit.MILLISECONDS.toNanos(
         Math.min(MAX_EVICTION_SWEEP_INTERVAL_MS, Math.max(1, evictAfterMillis / 2)));
-    if (now - lastSweep[0] < sweepIntervalNanos) {
+    if (lastSweep[0] != NEVER_SWEPT && now - lastSweep[0] < sweepIntervalNanos) {
       return;
     }
     lastSweep[0] = now;

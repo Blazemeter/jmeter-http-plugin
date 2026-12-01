@@ -320,6 +320,9 @@ public class ClientResourceScalingTest extends HTTP2TestBase {
   public void sharedPoolServesMoreClientsThanItsWorkerThreads() throws Exception {
     JMeterUtils.setProperty(SHARED_POOL, "true");
     JMeterUtils.setProperty("httpJettyClient.maxThreads", "8");
+    // The shared pool only grows: one an earlier test built with 500 workers would serve these 12
+    // clients whatever the selectors took, and the test would prove nothing. Start from a new one.
+    HTTP2JettyClient.detachSharedThreadPool();
     try {
       int port = startHttp2Server();
       for (int i = 0; i < 12; i++) {
@@ -329,10 +332,39 @@ public class ClientResourceScalingTest extends HTTP2TestBase {
         sampler.setPath(SERVER_PATH_200 + "?client=" + i);
         sampler.setProperty("HTTP2Sampler.happyEyeballsDelayMs", String.valueOf(250 + i));
         assertSuccessful(sampler.sample());
+        assertThat(HTTP2JettyClient.getSharedPoolWorkerThreads())
+            .as("the pool these clients share keeps 8 worker threads")
+            .isEqualTo(8);
       }
     } finally {
       JMeterUtils.getJMeterProperties().remove("httpJettyClient.maxThreads");
+      // The next test gets a pool sized by its own settings, not this small one.
+      HTTP2JettyClient.detachSharedThreadPool();
     }
+  }
+
+  /**
+   * A protocol variant whose start throws is left FAILED by Jetty, which is not running but not
+   * stopped either. The cleanup after the failure, and a later stop of the whole client, used to
+   * skip it for not running; it is stopped instead, so it ends STOPPED.
+   */
+  @Test
+  public void aVariantThatFailsToStartEndsStopped() throws Exception {
+    HTTP2JettyClient client = newClient();
+    client.start();
+    org.eclipse.jetty.client.HttpClient http1Only =
+        (org.eclipse.jetty.client.HttpClient) field(client, "httpClientHttp1Only");
+    // No such TLS protocol: the SSL context factory, and so the variant, fails to start.
+    http1Only.getSslContextFactory().setProtocol("NO-SUCH-TLS-PROTOCOL");
+    java.lang.reflect.Method startedOrFail = HTTP2JettyClient.class.getDeclaredMethod(
+        "startedOrFail", org.eclipse.jetty.client.HttpClient.class);
+    startedOrFail.setAccessible(true);
+
+    assertThatThrownBy(() -> startedOrFail.invoke(client, http1Only))
+        .isInstanceOf(java.lang.reflect.InvocationTargetException.class);
+
+    assertThat(http1Only.getState()).isEqualTo("STOPPED");
+    assertThat(client.getStartedClientCount()).isZero();
   }
 
   @Test
@@ -403,6 +435,47 @@ public class ClientResourceScalingTest extends HTTP2TestBase {
     assertThat(threadClients()).as("collected, so nothing holds it any more")
         .doesNotContain(sender);
     awaitStopped(sender);
+  }
+
+  /**
+   * Collecting an async exchange uses the client that sent it without going through the cache, so
+   * it records that use itself. A request that takes longer than the eviction period would
+   * otherwise leave the client's last use at the dispatch, and the next sweep would evict a client
+   * that was used a moment ago.
+   */
+  @Test
+  public void collectingAnAsyncExchangeCountsAsUsingItsClient() throws Exception {
+    JMeterUtils.setProperty(EVICTION, "300");
+    HTTP2Sampler other = httpsSampler(startHttp2Server());
+    assertSuccessful(other.sample());
+    HTTP2JettyClient otherClient = onlyClientOf();
+    CountDownLatch requestArrived = new CountDownLatch(1);
+    List<Callback> heldResponses = new ArrayList<>();
+    int port = startHeldResponseServer(requestArrived, heldResponses);
+    HTTP2Sampler async = new HTTP2Sampler();
+    async.setMethod(HTTPConstants.GET);
+    async.setProtocol("http");
+    async.setDomain("localhost");
+    async.setPort(port);
+    async.setPath("/held");
+    async.setResponseTimeout(String.valueOf(AWAIT_MILLIS));
+    async.setSyncRequest(false);
+    samplers.add(async);
+
+    assertThat(async.sample()).as("the send turn reports nothing yet").isNull();
+    assertThat(requestArrived.await(AWAIT_MILLIS, TimeUnit.MILLISECONDS)).isTrue();
+    HTTP2JettyClient sender = threadClients().stream().filter(c -> c != otherClient)
+        .findFirst().orElseThrow(IllegalStateException::new);
+    Thread.sleep(450);
+    synchronized (heldResponses) {
+      heldResponses.forEach(Callback::succeeded);
+    }
+    awaitResponseArrived(async);
+    assertSuccessful(async.sample());
+    assertSuccessful(other.sample());
+
+    assertThat(threadClients()).as("its client was used by the collection a moment ago")
+        .contains(sender);
   }
 
   /**

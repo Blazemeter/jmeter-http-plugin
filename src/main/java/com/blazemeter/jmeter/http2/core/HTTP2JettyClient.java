@@ -1425,7 +1425,15 @@ public class HTTP2JettyClient {
       CustomWwwAuthenticationProtocolHandler.install(client);
       return client;
     } catch (Exception e) {
-      stopClient(client, null);
+      // A start that throws leaves the client FAILED, not STOPPED; stopClient stops that too.
+      Exception cleanupFailure = stopClient(client, null);
+      if (cleanupFailure != null) {
+        e.addSuppressed(cleanupFailure);
+        if (cleanupFailure instanceof InterruptedException) {
+          // stopClient cleared it so a stop() loop could go on; nothing here restores it later.
+          Thread.currentThread().interrupt();
+        }
+      }
       throw e;
     } finally {
       reserveSharedPoolSelectors(0);
@@ -1949,7 +1957,9 @@ public class HTTP2JettyClient {
   }
 
   private static Exception stopClient(HttpClient client, Exception firstFailure) {
-    if (client == null || !client.isRunning()) {
+    // Not "!isRunning()": a client whose start threw is FAILED, which is not running either, and
+    // stop() is what moves it to STOPPED. Only a client stopped or stopping already is skipped.
+    if (client == null || client.isStopped() || client.isStopping()) {
       return firstFailure;
     }
     try {
@@ -4278,6 +4288,21 @@ public class HTTP2JettyClient {
     synchronized (SHARED_POOL_LOCK) {
       QueuedThreadPool pool = sharedThreadPool;
       return pool == null ? -1 : pool.getMaxThreads();
+    }
+  }
+
+  /**
+   * For tests: forgets the shared pool, so the next client builds a fresh one with the worker
+   * threads configured then. The pool only ever grows, so a test asking for a small pool would
+   * otherwise get whatever an earlier test sized it to. Not stopped: clients other tests left
+   * running still use it, and its threads are daemon threads reclaimed when idle.
+   */
+  static void detachSharedThreadPool() {
+    synchronized (SHARED_POOL_LOCK) {
+      sharedThreadPool = null;
+      sharedExecutor = null;
+      sharedMaxThreads = -1;
+      sharedMinThreads = -1;
     }
   }
 
