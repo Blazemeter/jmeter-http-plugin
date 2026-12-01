@@ -1359,15 +1359,14 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
    * leave some of them running, which in the GUI outlives the test until the reaper gets to them.
    *
    * <p>The reaper runs one task at a time in order, so a marker task completes only after every
-   * stop queued before it.
+   * stop queued before it. The marker is queued even when the reaper looks idle: an empty queue
+   * and no active task is no barrier, since a worker that has just taken a stop from the queue
+   * does not count as active until it starts running it.
    *
    * @return whether every stop queued before the call finished in time.
    */
   @VisibleForTesting
   static boolean awaitEvictedClientsStopped(long timeoutMillis) {
-    if (CLIENT_REAPER.getActiveCount() == 0 && CLIENT_REAPER.getQueue().isEmpty()) {
-      return true;
-    }
     java.util.concurrent.Future<?> marker = CLIENT_REAPER.submit(() -> { });
     try {
       marker.get(timeoutMillis, TimeUnit.MILLISECONDS);
