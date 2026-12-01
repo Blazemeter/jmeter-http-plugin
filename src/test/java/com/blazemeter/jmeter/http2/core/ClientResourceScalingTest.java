@@ -389,6 +389,48 @@ public class ClientResourceScalingTest extends HTTP2TestBase {
         .hasSize(2);
   }
 
+  /**
+   * An evicted client waits in the reaper's queue, still running, until its stop comes up. The end
+   * of a test waits for those stops, so no evicted client outlives the test - in the GUI, JMeter
+   * stays up between runs. A busy reaper stands in for a queue of slow stops.
+   */
+  @Test
+  public void theEndOfATestWaitsForEvictedClientsToStop() throws Exception {
+    JMeterUtils.setProperty(EVICTION, "100");
+    HTTP2Sampler first = httpsSampler(startHttp2Server());
+    HTTP2Sampler second = httpsSampler(startHttp2Server());
+    assertSuccessful(first.sample());
+    HTTP2JettyClient firstClient = onlyClientOf();
+    assertSuccessful(second.sample());
+    CountDownLatch reaperBusy = new CountDownLatch(1);
+    clientReaper().execute(() -> {
+      reaperBusy.countDown();
+      try {
+        Thread.sleep(500);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    });
+    assertThat(reaperBusy.await(AWAIT_MILLIS, TimeUnit.MILLISECONDS)).isTrue();
+
+    Thread.sleep(250);
+    assertSuccessful(second.sample());
+    assertThat(threadClients()).as("evicted").doesNotContain(firstClient);
+    assertThat(firstClient.getStartedClientCount()).as("its stop waits behind the busy reaper")
+        .isPositive();
+
+    second.testEnded();
+
+    assertThat(firstClient.getStartedClientCount()).as("stopped by the time the test ended")
+        .isZero();
+  }
+
+  private static java.util.concurrent.ExecutorService clientReaper() throws Exception {
+    Field field = HTTP2Sampler.class.getDeclaredField("CLIENT_REAPER");
+    field.setAccessible(true);
+    return (java.util.concurrent.ExecutorService) field.get(null);
+  }
+
   @Test
   public void evictionIsOffWhenThePeriodIsZero() throws Exception {
     JMeterUtils.setProperty(EVICTION, "0");

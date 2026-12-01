@@ -119,6 +119,8 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
    * created on demand and released when idle.
    */
   private static final ThreadPoolExecutor CLIENT_REAPER = newClientReaper();
+  /** How long the end of a test waits for the reaper to stop the clients evicted before it. */
+  private static final long EVICTED_CLIENTS_STOP_TIMEOUT_MS = 30000;
 
   private static final boolean IGNORE_FAILED_EMBEDDED_RESOURCES =
       getPropDefault(
@@ -1350,6 +1352,39 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
     }
   }
 
+  /**
+   * Waits, up to {@code timeoutMillis}, for the reaper to stop every client evicted so far. Threads
+   * stop their own clients when they finish, but an evicted client waits in the reaper's queue
+   * with its selectors and buffers until its turn comes; without this, the end of a test could
+   * leave some of them running, which in the GUI outlives the test until the reaper gets to them.
+   *
+   * <p>The reaper runs one task at a time in order, so a marker task completes only after every
+   * stop queued before it.
+   *
+   * @return whether every stop queued before the call finished in time.
+   */
+  @VisibleForTesting
+  static boolean awaitEvictedClientsStopped(long timeoutMillis) {
+    if (CLIENT_REAPER.getActiveCount() == 0 && CLIENT_REAPER.getQueue().isEmpty()) {
+      return true;
+    }
+    java.util.concurrent.Future<?> marker = CLIENT_REAPER.submit(() -> { });
+    try {
+      marker.get(timeoutMillis, TimeUnit.MILLISECONDS);
+      return true;
+    } catch (TimeoutException e) {
+      LOG.warn("Evicted BlazeMeter HTTP clients still stopping after {} ms; {} left in the queue",
+          timeoutMillis, CLIENT_REAPER.getQueue().size());
+      return false;
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return false;
+    } catch (java.util.concurrent.ExecutionException e) {
+      // The marker does nothing, so it cannot fail; the stops before it log their own failures.
+      return true;
+    }
+  }
+
   private static ThreadPoolExecutor newClientReaper() {
     ThreadPoolExecutor reaper = new ThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS,
         new LinkedBlockingQueue<>(), runnable -> {
@@ -2174,6 +2209,7 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
   @Override
   public void testEnded() {
     super.testEnded();
+    awaitEvictedClientsStopped(EVICTED_CLIENTS_STOP_TIMEOUT_MS);
     HTTP2JettyClient.clearStaticProtocolCaches();
     System.gc(); // Force free memory
   }
