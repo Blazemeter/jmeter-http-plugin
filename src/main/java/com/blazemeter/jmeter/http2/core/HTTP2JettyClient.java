@@ -1364,8 +1364,7 @@ public class HTTP2JettyClient {
     }
     attachSharedScheduler();
     if (!heExecutorsRegistered) {
-      ensureHappyEyeballsExecutors();
-      HAPPY_EYEBALLS_CLIENTS.incrementAndGet();
+      registerHappyEyeballsUser();
       heExecutorsRegistered = true;
     }
     if (lazyClientStart) {
@@ -1918,11 +1917,7 @@ public class HTTP2JettyClient {
       // - and clearing it would poison it for any I/O thread still finishing its shutdown. See
       // createByteBufferPool().
       if (heExecutorsRegistered) {
-        int remaining = HAPPY_EYEBALLS_CLIENTS.decrementAndGet();
-        if (remaining <= 0) {
-          HAPPY_EYEBALLS_CLIENTS.set(0);
-          shutdownHappyEyeballsExecutors();
-        }
+        unregisterHappyEyeballsUser();
         heExecutorsRegistered = false;
       }
       if (firstFailure != null) {
@@ -4382,17 +4377,55 @@ public class HTTP2JettyClient {
     }
   }
 
-  private static void shutdownHappyEyeballsExecutors() {
-    ScheduledExecutorService scheduler;
-    ExecutorService executor;
+  /**
+   * Counts a client as a user of the Happy Eyeballs executors, creating them if needed. The check
+   * and the count happen under the same lock as the last user's detach in
+   * {@link #unregisterHappyEyeballsUser()}: done apart, a client could find the executors still
+   * there, a stopping client could then see zero users and shut them down, and the new client's
+   * first HTTP/3 race would fail on a missing or shut-down executor. Clients are stopped mid-run on
+   * the eviction reaper while other threads build new ones, so the two do meet.
+   */
+  private static void registerHappyEyeballsUser() {
     synchronized (HAPPY_EYEBALLS_LOCK) {
-      scheduler = happyEyeballsScheduler;
-      executor = happyEyeballsExecutor;
-      happyEyeballsScheduler = null;
-      happyEyeballsExecutor = null;
+      ensureHappyEyeballsExecutors();
+      HAPPY_EYEBALLS_CLIENTS.incrementAndGet();
+    }
+  }
+
+  /**
+   * Gives back a client's use of the Happy Eyeballs executors. The last user detaches them under
+   * the lock and shuts them down outside it, since the shutdown waits for running tasks; a client
+   * registering meanwhile creates fresh ones.
+   */
+  private static void unregisterHappyEyeballsUser() {
+    ScheduledExecutorService scheduler = null;
+    ExecutorService executor = null;
+    synchronized (HAPPY_EYEBALLS_LOCK) {
+      if (HAPPY_EYEBALLS_CLIENTS.decrementAndGet() <= 0) {
+        HAPPY_EYEBALLS_CLIENTS.set(0);
+        scheduler = happyEyeballsScheduler;
+        executor = happyEyeballsExecutor;
+        happyEyeballsScheduler = null;
+        happyEyeballsExecutor = null;
+      }
     }
     shutdownExecutor(scheduler);
     shutdownExecutor(executor);
+  }
+
+  /** For tests: clients counted as users of the Happy Eyeballs executors. */
+  static int getHappyEyeballsUsers() {
+    synchronized (HAPPY_EYEBALLS_LOCK) {
+      return HAPPY_EYEBALLS_CLIENTS.get();
+    }
+  }
+
+  /** For tests: whether both Happy Eyeballs executors are there and accept work. */
+  static boolean happyEyeballsExecutorsAvailable() {
+    synchronized (HAPPY_EYEBALLS_LOCK) {
+      return happyEyeballsScheduler != null && !happyEyeballsScheduler.isShutdown()
+          && happyEyeballsExecutor != null && !happyEyeballsExecutor.isShutdown();
+    }
   }
 
   private static void shutdownExecutor(ExecutorService executor) {

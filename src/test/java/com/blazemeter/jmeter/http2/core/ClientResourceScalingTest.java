@@ -230,6 +230,40 @@ public class ClientResourceScalingTest extends HTTP2TestBase {
     assertSharedPoolCeilingCoversSelectors();
   }
 
+  /**
+   * Eviction stops clients on the reaper while other JMeter threads build new ones. A client that
+   * registers as the last one stops must still find the Happy Eyeballs executors running for as
+   * long as it is registered: checking for them and counting the client used to happen apart from
+   * the last user's shutdown, so a new client could count itself against executors being shut
+   * down and fail its first HTTP/3 race on a missing or shut-down executor.
+   */
+  @Test
+  public void aRegisteredClientAlwaysFindsTheHappyEyeballsExecutors() throws Exception {
+    int before = HTTP2JettyClient.getHappyEyeballsUsers();
+    int threads = 16;
+    int rounds = 100;
+    List<HTTP2JettyClient> perThread = new ArrayList<>();
+    for (int i = 0; i < threads; i++) {
+      perThread.add(newClient());
+    }
+    AtomicInteger missing = new AtomicInteger();
+    // Each thread starts and stops its own client over and over: every stop that leaves no user
+    // shuts the executors down, while the other threads keep registering.
+    runAtOnce(perThread, client -> {
+      for (int round = 0; round < rounds; round++) {
+        client.start();
+        if (!HTTP2JettyClient.happyEyeballsExecutorsAvailable()) {
+          missing.incrementAndGet();
+        }
+        client.stop();
+      }
+    });
+
+    assertThat(missing.get()).as("starts that found no running executors while registered")
+        .isZero();
+    assertThat(HTTP2JettyClient.getHappyEyeballsUsers()).isEqualTo(before);
+  }
+
   private interface ClientAction {
     void run(HTTP2JettyClient client) throws Exception;
   }

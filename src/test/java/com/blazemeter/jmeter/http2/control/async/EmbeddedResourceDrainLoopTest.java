@@ -10,13 +10,16 @@ import com.blazemeter.jmeter.http2.core.SampleClock;
 import com.blazemeter.jmeter.http2.sampler.HTTP2Sampler;
 import java.io.Closeable;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.jmeter.protocol.http.sampler.HTTPSampleResult;
 import org.apache.jmeter.protocol.http.util.HTTPConstants;
@@ -276,6 +279,87 @@ public class EmbeddedResourceDrainLoopTest extends HTTP2TestBase {
         .as("after a slot timeout, remaining undispatched URLs must still be attempted "
             + "(reported as failed children), not abandoned")
         .contains("/stall-a.png", "/stall-b.png", "/stall-c.png");
+  }
+
+  /**
+   * An embedded resource dispatched async holds its client against idle eviction until it is
+   * collected. One the drain gives up on - waiting for a free slot, or for its own response - is
+   * discarded instead, so the drain has to give that hold back: otherwise the client can never be
+   * evicted and stays for the rest of the thread. Two slots and three stalled resources go through
+   * both: the slot wait fails the first two, and the drain times out the third.
+   */
+  @Test
+  public void embeddedResourcesTheDrainGivesUpOnLeaveNoClientHeld() throws Exception {
+    ProbeSampler sampler = new ProbeSampler();
+    sampler.setName("main-page");
+    sampler.setProtocol("http");
+    sampler.setDomain(peer.host());
+    sampler.setPort(peer.port());
+    sampler.setPath("/");
+    sampler.setMethod(HTTPConstants.GET);
+    sampler.setConcurrentDwn(true);
+    sampler.setConcurrentPool("2");
+    sampler.setImageParser(true);
+    sampler.setResponseTimeout(String.valueOf(RESPONSE_TIMEOUT_MILLIS));
+
+    HTTPSampleResult page = new HTTPSampleResult();
+    page.setSampleLabel("main-page");
+    page.setContentType("text/html; charset=UTF-8");
+    page.setDataType(SampleResult.TEXT);
+    page.setURL(new java.net.URL("http", peer.host(), peer.port(), "/"));
+    page.sampleStart();
+    page.setResponseData(
+        "<html><body>"
+            + "<img src=\"/held-a.png\">"
+            + "<img src=\"/held-b.png\">"
+            + "<img src=\"/held-c.png\">"
+            + "</body></html>",
+        StandardCharsets.UTF_8.name());
+    page.setResponseCodeOK();
+    page.setSuccessful(true);
+    page.sampleEnd();
+
+    AtomicReference<Integer> clients = new AtomicReference<>();
+    AtomicReference<Integer> held = new AtomicReference<>();
+    AtomicReference<Throwable> failure = new AtomicReference<>();
+    Thread worker = new Thread(() -> {
+      try {
+        sampler.drainEmbeddedResources(page);
+        // The client cache is per thread: read it on the thread that drained.
+        Collection<HTTP2JettyClient> threadClients = threadClients();
+        clients.set(threadClients.size());
+        held.set((int) threadClients.stream().filter(HTTP2JettyClient::isHeldForCollection)
+            .count());
+      } catch (Throwable t) {
+        failure.set(t);
+      } finally {
+        sampler.threadFinished();
+      }
+    }, "embedded-held-clients");
+    worker.setDaemon(true);
+    worker.start();
+    worker.join(WATCHDOG_MILLIS);
+    boolean stillRunning = worker.isAlive();
+    if (stillRunning) {
+      worker.interrupt();
+      worker.join(2_000L);
+    }
+
+    assertThat(stillRunning).isFalse();
+    assertThat(failure.get()).isNull();
+    assertThat(clients.get()).as("the embedded resources were sent on a client").isPositive();
+    assertThat(held.get())
+        .as("clients still held for embedded resources the drain discarded")
+        .isZero();
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Collection<HTTP2JettyClient> threadClients() throws ReflectiveOperationException {
+    Field field = HTTP2Sampler.class.getDeclaredField("CONNECTIONS");
+    field.setAccessible(true);
+    ThreadLocal<Map<?, HTTP2JettyClient>> connections =
+        (ThreadLocal<Map<?, HTTP2JettyClient>>) field.get(null);
+    return new ArrayList<>(connections.get().values());
   }
 
   /**

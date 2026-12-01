@@ -938,6 +938,9 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
         listener.cancel(true);
       }
       subres.addSubResult(embeddedTimeoutErrorResult(embedded, startedAtNanos));
+      // After the result, which reads the listener: the child is discarded here, and it still
+      // holds its client against eviction until its pending state is cleared.
+      embedded.clearPendingSampleState();
     }
     setParentSampleSuccess(subres, false);
   }
@@ -1926,11 +1929,9 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
    */
   private void abortPendingEmbeddedRequests(List<TestElement> samplers) {
     for (TestElement element : samplers) {
-      HTTP2FutureResponseListener listener =
-          ((HTTP2Sampler) element).getFutureResponseListener();
-      if (listener != null && !listener.isDone() && !listener.isCancelled()) {
-        listener.cancel(true);
-      }
+      // Cancels a request still in flight and gives back the child's hold on its client, which
+      // would otherwise keep that client from ever being evicted.
+      ((HTTP2Sampler) element).clearPendingSampleState();
     }
     samplers.clear();
   }
@@ -1989,6 +1990,8 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
         samplers.remove(0);
         listener.cancel(true);
         subres.addSubResult(embeddedTimeoutErrorResult(embeddedSampler, startNanos));
+        // After the result, which reads the listener: gives back the child's hold on its client.
+        embeddedSampler.clearPendingSampleState();
         setParentSampleSuccess(subres, false);
         return false;
       }
