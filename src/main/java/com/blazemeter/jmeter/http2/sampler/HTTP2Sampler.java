@@ -95,7 +95,9 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
   /**
    * How long a cached client may go unused before its thread stops it ({@code <= 0} disables).
    * Defaults to the connection idle timeout: by then Jetty has already closed the client's idle
-   * connections, so what eviction releases is threads and memory, not warm connections.
+   * connections, so what eviction releases is threads and memory, not warm connections. What it
+   * does drop is the client's TLS session cache and cached authentication results: a rebuilt
+   * client does a full TLS handshake on its first connections.
    */
   private static final String CLIENT_IDLE_EVICTION_PROPERTY =
       "httpJettyClient.clientIdleEvictionMs";
@@ -121,6 +123,15 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
   private static final ThreadPoolExecutor CLIENT_REAPER = newClientReaper();
   /** How long the end of a test waits for the reaper to stop the clients evicted before it. */
   private static final long EVICTED_CLIENTS_STOP_TIMEOUT_MS = 30000;
+  private static final long NO_TEST_END_WAIT_DEADLINE = Long.MIN_VALUE;
+  private static final Object TEST_END_WAIT_LOCK = new Object();
+  /**
+   * When the end of the current test stops waiting for evicted clients, set by the first sampler
+   * whose {@link #testEnded()} runs. JMeter calls it on every sampler of the plan, so the wait is
+   * one budget for the test, not one per sampler: a stop that hangs must not hold the end of a plan
+   * with 40 samplers for 40 times the timeout. Guarded by {@link #TEST_END_WAIT_LOCK}.
+   */
+  private static long testEndWaitDeadlineNanos = NO_TEST_END_WAIT_DEADLINE;
 
   private static final boolean IGNORE_FAILED_EMBEDDED_RESOURCES =
       getPropDefault(
@@ -1372,6 +1383,18 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
    *
    * @return whether every stop queued before the call finished in time.
    */
+  /** What is left of this test's wait for evicted clients, starting it on the first call. */
+  private static long remainingTestEndWaitMillis() {
+    synchronized (TEST_END_WAIT_LOCK) {
+      long now = System.nanoTime();
+      if (testEndWaitDeadlineNanos == NO_TEST_END_WAIT_DEADLINE) {
+        testEndWaitDeadlineNanos =
+            now + TimeUnit.MILLISECONDS.toNanos(EVICTED_CLIENTS_STOP_TIMEOUT_MS);
+      }
+      return TimeUnit.NANOSECONDS.toMillis(testEndWaitDeadlineNanos - now);
+    }
+  }
+
   @VisibleForTesting
   static boolean awaitEvictedClientsStopped(long timeoutMillis) {
     java.util.concurrent.Future<?> marker = CLIENT_REAPER.submit(() -> { });
@@ -2213,9 +2236,20 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
   }
 
   @Override
+  public void testStarted() {
+    super.testStarted();
+    synchronized (TEST_END_WAIT_LOCK) {
+      testEndWaitDeadlineNanos = NO_TEST_END_WAIT_DEADLINE;
+    }
+  }
+
+  @Override
   public void testEnded() {
     super.testEnded();
-    awaitEvictedClientsStopped(EVICTED_CLIENTS_STOP_TIMEOUT_MS);
+    long remainingMillis = remainingTestEndWaitMillis();
+    if (remainingMillis > 0) {
+      awaitEvictedClientsStopped(remainingMillis);
+    }
     HTTP2JettyClient.clearStaticProtocolCaches();
     System.gc(); // Force free memory
   }

@@ -272,18 +272,19 @@ public class NewUserIterationConnectionResetTest extends HTTP2TestBase {
   private HttpClient http1OnlyJettyClient() throws Exception {
     Collection<HTTP2JettyClient> clients = samplerClients();
     assertThat(clients).as("clients the sampler created").hasSize(1);
-    HttpClient http1Client;
+    HTTP2JettyClient wrapper = clients.iterator().next();
     try {
       Field field = HTTP2JettyClient.class.getDeclaredField("httpClientHttp1Only");
       field.setAccessible(true);
-      http1Client = (HttpClient) field.get(clients.iterator().next());
+      HttpClient http1Client = (HttpClient) field.get(wrapper);
+      // Started the way a request starts it, so the wrapper accounts for its selector.
+      java.lang.reflect.Method startedOrFail =
+          HTTP2JettyClient.class.getDeclaredMethod("startedOrFail", HttpClient.class);
+      startedOrFail.setAccessible(true);
+      return (HttpClient) startedOrFail.invoke(wrapper, http1Client);
     } catch (ReflectiveOperationException e) {
-      throw new IllegalStateException("Could not read the HTTP/1.1-only client", e);
+      throw new IllegalStateException("Could not start the HTTP/1.1-only client", e);
     }
-    if (!http1Client.isStarted()) {
-      http1Client.start();
-    }
-    return http1Client;
   }
 
   private static AbstractConnectionPool connectionPoolOf(HttpClient httpClient) {

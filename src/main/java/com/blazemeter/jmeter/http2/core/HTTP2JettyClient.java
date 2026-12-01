@@ -250,6 +250,8 @@ public class HTTP2JettyClient {
    * client once the selectors alone reached it ("Insufficient configured threads").
    */
   private static final AtomicInteger SHARED_POOL_SELECTORS = new AtomicInteger();
+  private static final String SHARED_POOL_MAX_THREADS_PROPERTY = "httpJettyClient.sharedMaxThreads";
+  private static final int DEFAULT_SHARED_POOL_MAX_THREADS = 500;
   private static final Object SHARED_SCHEDULER_LOCK = new Object();
   private static final String SHARED_SCHEDULER_NAME = "http2-scheduler";
   /** Guarded by {@link #SHARED_SCHEDULER_LOCK}. */
@@ -283,6 +285,8 @@ public class HTTP2JettyClient {
   private int maxBufferSize = -1;
   private int maxThreads = 5;
   private boolean maxThreadsConfigured = false;
+  /** Worker threads of the shared pool; see {@link #resolveSharedPoolMaxThreads()}. */
+  private int sharedPoolMaxThreads = DEFAULT_SHARED_POOL_MAX_THREADS;
   private int minThreads = 1;
   private int maxRequestsQueuedPerDestination = Short.MAX_VALUE;
   private int maxConnectionsPerDestination = 100;
@@ -1040,9 +1044,7 @@ public class HTTP2JettyClient {
             String.valueOf(idleTimeout)));
     sharedThreadPoolEnabled =
         BzmHttpPluginProperties.getPropDefault("httpJettyClient.sharedThreadPool", true);
-    if (sharedThreadPoolEnabled && !maxThreadsConfigured) {
-      maxThreads = 500;
-    }
+    sharedPoolMaxThreads = resolveSharedPoolMaxThreads();
     lazyClientStart =
         BzmHttpPluginProperties.getPropDefault("httpJettyClient.lazyClientStart", true);
     sharedSchedulerEnabled =
@@ -1540,6 +1542,19 @@ public class HTTP2JettyClient {
   /** Records that a sampler is about to use this client; see {@link #getIdleMillis()}. */
   public void markUsed() {
     lastUsedNanos = System.nanoTime();
+  }
+
+  /**
+   * Hands a response this client got to the sampler's result processing, recording the use first.
+   * That processing can follow a redirect or fetch embedded resources from other origins, and each
+   * of those may sweep this thread's clients while the sample that used this one is still running:
+   * a use recorded only when the sample began, longer ago than the eviction period, would let that
+   * sweep evict it.
+   */
+  private HTTPSampleResult processSampleResult(HTTP2Sampler sampler, boolean areFollowingRedirect,
+                                               int depth, HTTPSampleResult result) {
+    markUsed();
+    return sampler.resultProcessing(areFollowingRedirect, depth, result);
   }
 
   /** How long ago a sampler last asked for this client, in milliseconds. */
@@ -2242,7 +2257,7 @@ public class HTTP2JettyClient {
     stampSampleEnd(result, listener);
 
     resetSamplerDataBeforeResultProcessing(result);
-    return sampler.resultProcessing(areFollowingRedirect, depth, result);
+    return processSampleResult(sampler, areFollowingRedirect, depth, result);
   }
 
   /**
@@ -2291,7 +2306,7 @@ public class HTTP2JettyClient {
     result.setEncodingAndType(contentType);
 
     resetSamplerDataBeforeResultProcessing(result);
-    return sampler.resultProcessing(areFollowingRedirect, depth, result);
+    return processSampleResult(sampler, areFollowingRedirect, depth, result);
   }
 
   /**
@@ -2344,7 +2359,7 @@ public class HTTP2JettyClient {
       }
 
       resetSamplerDataBeforeResultProcessing(result);
-      return sampler.resultProcessing(areFollowingRedirect, depth, result);
+      return processSampleResult(sampler, areFollowingRedirect, depth, result);
     } catch (ExecutionException e) {
       LOG.error("=== ExecutionException caught in sampleFromListener() ===");
       LOG.error("Exception type: {}", e.getClass().getName());
@@ -2376,7 +2391,7 @@ public class HTTP2JettyClient {
           listener.endHoldingQueueWaitAsIdle(result, collectedAtNanos,
               result.currentTimeInMillis());
           resetSamplerDataBeforeResultProcessing(result);
-          return sampler.resultProcessing(areFollowingRedirect, depth, result);
+          return processSampleResult(sampler, areFollowingRedirect, depth, result);
         } catch (Exception retryException) {
           LOG.error("Retry after GOAWAY failed", retryException);
           if (enableHttp1) {
@@ -4115,6 +4130,25 @@ public class HTTP2JettyClient {
     return getSharedExecutor();
   }
 
+  /**
+   * Worker threads of the shared pool. {@code httpJettyClient.sharedMaxThreads} when set. Otherwise
+   * {@code maxThreads}, but only for a configuration that turned the shared pool on itself: before
+   * the shared pool became the default, that was what sized it. Otherwise 500. A {@code maxThreads}
+   * set for the pool of each client, the default before, keeps meaning that and never caps the one
+   * pool every JMeter thread shares.
+   */
+  private int resolveSharedPoolMaxThreads() {
+    if (BzmHttpPluginProperties.isDefined(SHARED_POOL_MAX_THREADS_PROPERTY)) {
+      return Integer.parseInt(BzmHttpPluginProperties.getPropDefault(
+          SHARED_POOL_MAX_THREADS_PROPERTY, String.valueOf(DEFAULT_SHARED_POOL_MAX_THREADS)));
+    }
+    if (maxThreadsConfigured
+        && BzmHttpPluginProperties.isDefined("httpJettyClient.sharedThreadPool")) {
+      return maxThreads;
+    }
+    return DEFAULT_SHARED_POOL_MAX_THREADS;
+  }
+
   private Executor createLocalThreadPool(String name) {
     QueuedThreadPool queuedThreadPool = new QueuedThreadPool(maxThreads);
     queuedThreadPool.setMinThreads(minThreads);
@@ -4129,7 +4163,7 @@ public class HTTP2JettyClient {
     synchronized (SHARED_POOL_LOCK) {
       if (sharedExecutor == null) {
         if (sharedMaxThreads <= 0) {
-          sharedMaxThreads = maxThreads;
+          sharedMaxThreads = sharedPoolMaxThreads;
         }
 
         sharedThreadPool = new QueuedThreadPool(sharedMaxThreads);
@@ -4163,8 +4197,8 @@ public class HTTP2JettyClient {
         sharedMinThreads = minThreads;
         sharedExecutor = sharedThreadPool;
       } else if (sharedThreadPool != null
-          && (sharedMaxThreads != maxThreads || sharedMinThreads != minThreads)) {
-        int requestedMaxThreads = maxThreads;
+          && (sharedMaxThreads != sharedPoolMaxThreads || sharedMinThreads != minThreads)) {
+        int requestedMaxThreads = sharedPoolMaxThreads;
         int requestedMinThreads = minThreads;
         if (requestedMaxThreads > sharedMaxThreads || requestedMinThreads > sharedMinThreads) {
           int newMaxThreads = Math.max(sharedMaxThreads, requestedMaxThreads);

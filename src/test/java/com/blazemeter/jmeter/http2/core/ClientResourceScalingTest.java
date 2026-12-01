@@ -86,6 +86,7 @@ public class ClientResourceScalingTest extends HTTP2TestBase {
         JMeterUtils.setProperty(saved.getKey(), saved.getValue());
       }
     }
+    awaitEvictedClientsStopped();
   }
 
   @Test
@@ -319,7 +320,7 @@ public class ClientResourceScalingTest extends HTTP2TestBase {
   @Test
   public void sharedPoolServesMoreClientsThanItsWorkerThreads() throws Exception {
     JMeterUtils.setProperty(SHARED_POOL, "true");
-    JMeterUtils.setProperty("httpJettyClient.maxThreads", "8");
+    JMeterUtils.setProperty("httpJettyClient.sharedMaxThreads", "8");
     // The shared pool only grows: one an earlier test built with 500 workers would serve these 12
     // clients whatever the selectors took, and the test would prove nothing. Start from a new one.
     HTTP2JettyClient.detachSharedThreadPool();
@@ -337,8 +338,43 @@ public class ClientResourceScalingTest extends HTTP2TestBase {
             .isEqualTo(8);
       }
     } finally {
-      JMeterUtils.getJMeterProperties().remove("httpJettyClient.maxThreads");
+      JMeterUtils.getJMeterProperties().remove("httpJettyClient.sharedMaxThreads");
       // The next test gets a pool sized by its own settings, not this small one.
+      HTTP2JettyClient.detachSharedThreadPool();
+    }
+  }
+
+  /**
+   * {@code maxThreads} sized each client's own pool before the shared pool was the default. A
+   * configuration that set it for that keeps that meaning: it never caps the one pool every JMeter
+   * thread shares, which gets its own setting, 500 by default. Only a configuration that turned the
+   * shared pool on itself, when {@code maxThreads} was what sized it, keeps sizing it so.
+   */
+  @Test
+  public void maxThreadsSetForEachClientDoesNotCapTheSharedPool() throws Exception {
+    JMeterUtils.setProperty("httpJettyClient.maxThreads", "10");
+    try {
+      HTTP2JettyClient.detachSharedThreadPool();
+      newClient();
+      assertThat(HTTP2JettyClient.getSharedPoolWorkerThreads())
+          .as("maxThreads alone, as set for the pool of each client")
+          .isEqualTo(500);
+
+      JMeterUtils.setProperty(SHARED_POOL, "true");
+      HTTP2JettyClient.detachSharedThreadPool();
+      newClient();
+      assertThat(HTTP2JettyClient.getSharedPoolWorkerThreads())
+          .as("maxThreads with the shared pool turned on by the configuration itself")
+          .isEqualTo(10);
+
+      JMeterUtils.setProperty("httpJettyClient.sharedMaxThreads", "20");
+      HTTP2JettyClient.detachSharedThreadPool();
+      newClient();
+      assertThat(HTTP2JettyClient.getSharedPoolWorkerThreads()).as("sharedMaxThreads wins")
+          .isEqualTo(20);
+    } finally {
+      JMeterUtils.getJMeterProperties().remove("httpJettyClient.maxThreads");
+      JMeterUtils.getJMeterProperties().remove("httpJettyClient.sharedMaxThreads");
       HTTP2JettyClient.detachSharedThreadPool();
     }
   }
@@ -402,22 +438,38 @@ public class ClientResourceScalingTest extends HTTP2TestBase {
     assertSuccessful(first.sample());
     HTTP2JettyClient firstClient = onlyClientOf();
     assertSuccessful(second.sample());
+    second.testStarted();
+    // Busy until the test lets it go, not for a fixed time: on a loaded agent, a fixed delay could
+    // run out before the check below and let the reaper stop the client too early.
     CountDownLatch reaperBusy = new CountDownLatch(1);
+    CountDownLatch releaseReaper = new CountDownLatch(1);
     clientReaper().execute(() -> {
       reaperBusy.countDown();
       try {
-        Thread.sleep(500);
+        releaseReaper.await(AWAIT_MILLIS, TimeUnit.MILLISECONDS);
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
       }
     });
-    assertThat(reaperBusy.await(AWAIT_MILLIS, TimeUnit.MILLISECONDS)).isTrue();
+    try {
+      assertThat(reaperBusy.await(AWAIT_MILLIS, TimeUnit.MILLISECONDS)).isTrue();
 
-    Thread.sleep(250);
-    assertSuccessful(second.sample());
-    assertThat(threadClients()).as("evicted").doesNotContain(firstClient);
-    assertThat(firstClient.getStartedClientCount()).as("its stop waits behind the busy reaper")
-        .isPositive();
+      Thread.sleep(250);
+      assertSuccessful(second.sample());
+      assertThat(threadClients()).as("evicted").doesNotContain(firstClient);
+      assertThat(firstClient.getStartedClientCount()).as("its stop waits behind the busy reaper")
+          .isPositive();
+    } finally {
+      // The slow stops ahead of it finish while the end of the test waits.
+      CompletableFuture.runAsync(() -> {
+        try {
+          Thread.sleep(300);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+        releaseReaper.countDown();
+      });
+    }
 
     second.testEnded();
 
@@ -457,9 +509,14 @@ public class ClientResourceScalingTest extends HTTP2TestBase {
     HTTP2Sampler async = httpsSampler(startHttp2Server());
     async.setSyncRequest(false);
     HTTP2Sampler other = httpsSampler(startHttp2Server());
+    // Another client first: a thread with a single client never sweeps, so without it the check
+    // below would pass whether the held client is protected or not.
+    assertSuccessful(other.sample());
+    HTTP2JettyClient otherClient = onlyClientOf();
 
     assertThat(async.sample()).as("the send turn reports nothing yet").isNull();
-    HTTP2JettyClient sender = onlyClientOf();
+    HTTP2JettyClient sender = threadClients().stream().filter(c -> c != otherClient)
+        .findFirst().orElseThrow(IllegalStateException::new);
     awaitResponseArrived(async);
     awaitNoExchangesInFlight(sender);
     Thread.sleep(250);
@@ -752,12 +809,27 @@ public class ClientResourceScalingTest extends HTTP2TestBase {
     return threadClients.iterator().next();
   }
 
-  private static void awaitStopped(HTTP2JettyClient client) throws InterruptedException {
+  private static void awaitStopped(HTTP2JettyClient client) throws Exception {
     long deadline = System.currentTimeMillis() + AWAIT_MILLIS;
     while (client.getStartedClientCount() > 0 && System.currentTimeMillis() < deadline) {
       Thread.sleep(20);
     }
     assertThat(client.getStartedClientCount()).as("the evicted client is stopped").isZero();
+    // Its variants stop before it gives back the shared scheduler, Happy Eyeballs and selector
+    // counts, still on the reaper: wait for the whole stop.
+    awaitEvictedClientsStopped();
+  }
+
+  /**
+   * Waits for every stop the reaper has queued, so the shared counts a later test reads as its
+   * baseline are not still moving.
+   */
+  private static void awaitEvictedClientsStopped() throws Exception {
+    java.lang.reflect.Method await =
+        HTTP2Sampler.class.getDeclaredMethod("awaitEvictedClientsStopped", long.class);
+    await.setAccessible(true);
+    assertThat((Boolean) await.invoke(null, AWAIT_MILLIS)).as("the reaper finished its stops")
+        .isTrue();
   }
 
   private static void awaitNoExchangesInFlight(HTTP2JettyClient client)
