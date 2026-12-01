@@ -3,6 +3,7 @@ package com.blazemeter.jmeter.http2.core;
 import static com.blazemeter.jmeter.http2.core.ServerBuilder.HOST_NAME;
 import static com.blazemeter.jmeter.http2.core.ServerBuilder.SERVER_PATH_200;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.blazemeter.jmeter.http2.HTTP2TestBase;
 import com.blazemeter.jmeter.http2.core.ServerBuilder.TeardownableServer;
@@ -157,8 +158,11 @@ public class ClientResourceScalingTest extends HTTP2TestBase {
     int before = HTTP2JettyClient.getSharedSchedulerUsers();
     HTTP2JettyClient first = newClient();
     HTTP2JettyClient second = newClient();
+    first.start();
+    second.start();
+    second.start();
     assertThat(HTTP2JettyClient.getSharedSchedulerUsers())
-        .as("one use per client, however many connectors it builds")
+        .as("one use per client, however many connectors it builds or times it starts")
         .isEqualTo(before + 2);
 
     first.stop();
@@ -176,9 +180,84 @@ public class ClientResourceScalingTest extends HTTP2TestBase {
     JMeterUtils.setProperty(SHARED_SCHEDULER, "false");
     int before = HTTP2JettyClient.getSharedSchedulerUsers();
 
-    newClient();
+    newClient().start();
 
     assertThat(HTTP2JettyClient.getSharedSchedulerUsers()).isEqualTo(before);
+  }
+
+  /**
+   * A constructor that throws (HTTP/3 support that cannot load, for one) hands the caller no client
+   * to stop. So building a client takes nothing that only stop() gives back: the scheduler use is
+   * taken by start().
+   */
+  @Test
+  public void buildingAClientTakesNoSchedulerUseUntilItStarts() throws Exception {
+    int before = HTTP2JettyClient.getSharedSchedulerUsers();
+
+    HTTP2JettyClient client = newClient();
+    assertThat(HTTP2JettyClient.getSharedSchedulerUsers()).isEqualTo(before);
+
+    client.start();
+    assertThat(HTTP2JettyClient.getSharedSchedulerUsers()).isEqualTo(before + 1);
+  }
+
+  /**
+   * Clients start and stop protocol variants from many JMeter threads at once. Whatever the order
+   * they reach the pool in, its ceiling ends at the worker threads plus the selectors the running
+   * connectors hold - a count read before the pool's lock could be applied after a newer one.
+   */
+  @Test
+  public void sharedPoolCeilingCoversTheSelectorsAfterConcurrentStartsAndStops()
+      throws Exception {
+    JMeterUtils.setProperty(SHARED_POOL, "true");
+    int threads = 16;
+    List<HTTP2JettyClient> concurrent = new ArrayList<>();
+    for (int i = 0; i < threads; i++) {
+      HTTP2JettyClient client = newClient();
+      client.start();
+      concurrent.add(client);
+    }
+    java.lang.reflect.Method startedOrFail = HTTP2JettyClient.class.getDeclaredMethod(
+        "startedOrFail", org.eclipse.jetty.client.HttpClient.class);
+    startedOrFail.setAccessible(true);
+
+    runAtOnce(concurrent,
+        client -> startedOrFail.invoke(client, field(client, "httpClientHttp1Only")));
+    assertThat(HTTP2JettyClient.getSharedPoolSelectors()).isGreaterThanOrEqualTo(threads);
+    assertSharedPoolCeilingCoversSelectors();
+
+    runAtOnce(concurrent.subList(0, threads / 2), HTTP2JettyClient::stop);
+    assertSharedPoolCeilingCoversSelectors();
+  }
+
+  private interface ClientAction {
+    void run(HTTP2JettyClient client) throws Exception;
+  }
+
+  private static void runAtOnce(List<HTTP2JettyClient> targets, ClientAction action)
+      throws Exception {
+    java.util.concurrent.CyclicBarrier barrier =
+        new java.util.concurrent.CyclicBarrier(targets.size());
+    List<CompletableFuture<Void>> runs = new ArrayList<>();
+    for (HTTP2JettyClient target : targets) {
+      runs.add(CompletableFuture.runAsync(() -> {
+        try {
+          barrier.await(AWAIT_MILLIS, TimeUnit.MILLISECONDS);
+          action.run(target);
+        } catch (Exception e) {
+          throw new IllegalStateException(e);
+        }
+      }, runnable -> new Thread(runnable, "scaling-test-concurrent").start()));
+    }
+    CompletableFuture.allOf(runs.toArray(new CompletableFuture[0]))
+        .get(AWAIT_MILLIS, TimeUnit.MILLISECONDS);
+  }
+
+  private static void assertSharedPoolCeilingCoversSelectors() {
+    assertThat(HTTP2JettyClient.getSharedPoolMaxThreads())
+        .as("worker threads plus the selectors of the running connectors")
+        .isEqualTo(HTTP2JettyClient.getSharedPoolWorkerThreads()
+            + HTTP2JettyClient.getSharedPoolSelectors());
   }
 
   /**
@@ -256,6 +335,71 @@ public class ClientResourceScalingTest extends HTTP2TestBase {
     assertSuccessful(second.sample());
 
     assertThat(threadClients()).hasSize(2);
+  }
+
+  /**
+   * An async exchange can leave the wire long before its completion turn, and collecting it may
+   * still need the client that sent it (a GOAWAY retry, an HTTP/1.1 fallback, with the credentials
+   * installed when it was sent). Until it is collected, eviction leaves that client alone; once it
+   * is, the client is evicted like any other.
+   */
+  @Test
+  public void aClientIsNotEvictedWhileItsAsyncExchangeWaitsToBeCollected() throws Exception {
+    JMeterUtils.setProperty(EVICTION, "100");
+    HTTP2Sampler async = httpsSampler(startHttp2Server());
+    async.setSyncRequest(false);
+    HTTP2Sampler other = httpsSampler(startHttp2Server());
+
+    assertThat(async.sample()).as("the send turn reports nothing yet").isNull();
+    HTTP2JettyClient sender = onlyClientOf();
+    awaitResponseArrived(async);
+    awaitNoExchangesInFlight(sender);
+    Thread.sleep(250);
+    assertSuccessful(other.sample());
+
+    assertThat(threadClients()).as("unused past the period, but its exchange is not collected")
+        .contains(sender);
+    assertThat(sender.isStopped()).isFalse();
+    assertSuccessful(async.sample());
+    assertThat(threadClients()).as("collected by the client that sent it").contains(sender)
+        .hasSize(2);
+
+    Thread.sleep(250);
+    assertSuccessful(other.sample());
+    assertThat(threadClients()).as("collected, so nothing holds it any more")
+        .doesNotContain(sender);
+    awaitStopped(sender);
+  }
+
+  /**
+   * Eviction takes a client out of its thread's cache and hands its stop to another thread. From
+   * that moment it reads as stopped, and nothing - a retry still running on a Jetty thread - can
+   * start one of its protocol variants, which the stop could miss and nobody would stop again.
+   */
+  @Test
+  public void aRetiredClientStartsNoProtocolVariant() throws Exception {
+    HTTP2JettyClient client = newClient();
+    client.start();
+
+    client.retire();
+
+    assertThat(client.isStopped()).isTrue();
+    java.lang.reflect.Method startedOrFail = HTTP2JettyClient.class.getDeclaredMethod(
+        "startedOrFail", org.eclipse.jetty.client.HttpClient.class);
+    startedOrFail.setAccessible(true);
+    Object http1Only = field(client, "httpClientHttp1Only");
+    assertThatThrownBy(() -> startedOrFail.invoke(client, http1Only))
+        .hasRootCauseInstanceOf(IllegalStateException.class);
+    assertThat(client.getStartedClientCount()).isZero();
+  }
+
+  private static void awaitResponseArrived(HTTP2Sampler sampler) throws InterruptedException {
+    long deadline = System.currentTimeMillis() + AWAIT_MILLIS;
+    while (!sampler.getFutureResponseListener().isDone()
+        && System.currentTimeMillis() < deadline) {
+      Thread.sleep(20);
+    }
+    assertThat(sampler.getFutureResponseListener().isDone()).as("the response arrived").isTrue();
   }
 
   /**

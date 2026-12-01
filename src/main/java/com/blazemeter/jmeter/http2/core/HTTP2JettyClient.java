@@ -309,8 +309,13 @@ public class HTTP2JettyClient {
   private int sharedPoolSelectorsHeld = 0;
   /** When a sampler last asked for this client; read by the per-thread idle eviction. */
   private volatile long lastUsedNanos = System.nanoTime();
-  /** Set once {@link #stop()} begins; a stopped client is never handed out again. */
+  /**
+   * Set once {@link #stop()} begins, or when the client is retired for eviction; a stopped client
+   * is never handed out again and starts no protocol variant. Written under {@code this}.
+   */
   private volatile boolean stopped = false;
+  /** Async exchanges sent on this client and not collected yet; see {@link #holdForCollection}. */
+  private final AtomicInteger collectionHolds = new AtomicInteger();
 
   // Experimental HTTP/2 SETTINGS frame configuration
   // These can be adjusted via properties to fix protocol_error with specific servers
@@ -1354,8 +1359,10 @@ public class HTTP2JettyClient {
    * client the caller is about to discard.
    */
   public void start() throws Exception {
-    stopped = false;
-    reacquireSharedSchedulerAfterStop();
+    synchronized (this) {
+      stopped = false;
+    }
+    attachSharedScheduler();
     if (!heExecutorsRegistered) {
       ensureHappyEyeballsExecutors();
       HAPPY_EYEBALLS_CLIENTS.incrementAndGet();
@@ -1385,8 +1392,17 @@ public class HTTP2JettyClient {
    * <p>Synchronized because requests are not only built on the JMeter thread: the HTTP/3 race and
    * the GOAWAY / fallback retries build theirs on Jetty and Happy Eyeballs threads. A client that
    * fails to start is stopped again before the failure is thrown, so it holds no selector.
+   *
+   * <p>Refuses once the client is stopped or retired: a retry still running on a Jetty thread
+   * would otherwise start a variant of a client its owner already let go, and nobody would ever
+   * stop it again. {@link #stop()} and {@link #retire()} set the flag under the same lock, so a
+   * start in progress finishes first and the stop that follows takes that variant down too.
    */
   private synchronized HttpClient started(HttpClient client) throws Exception {
+    if (stopped) {
+      throw new IllegalStateException(
+          "BlazeMeter HTTP client " + httpClient.getName() + " is stopped");
+    }
     if (client.isStarted()) {
       return client;
     }
@@ -1429,7 +1445,8 @@ public class HTTP2JettyClient {
     int delta = held - sharedPoolSelectorsHeld;
     if (delta != 0) {
       sharedPoolSelectorsHeld = held;
-      resizeSharedPool(SHARED_POOL_SELECTORS.addAndGet(delta));
+      SHARED_POOL_SELECTORS.addAndGet(delta);
+      resizeSharedPool();
     }
   }
 
@@ -1445,10 +1462,11 @@ public class HTTP2JettyClient {
   }
 
   /**
-   * A client started again after {@link #stop()} gave the shared scheduler back, and the scheduler
-   * may have been stopped with its last user since. Its connectors are pointed at the current one.
+   * Points this client's connectors that are not running at the shared scheduler, taking one use
+   * of it that {@link #stop()} gives back. Done on every {@link #start()}: the first one, and one
+   * after a stop, when the scheduler may have been stopped with its last user since.
    */
-  private synchronized void reacquireSharedSchedulerAfterStop() {
+  private synchronized void attachSharedScheduler() {
     if (!sharedSchedulerEnabled || sharedSchedulerAcquired) {
       return;
     }
@@ -1481,6 +1499,35 @@ public class HTTP2JettyClient {
   /** Whether {@link #stop()} was called: an evicted or finished client, not to be used again. */
   public boolean isStopped() {
     return stopped;
+  }
+
+  /**
+   * Marks this client stopped now, ahead of the {@link #stop()} an evicting thread hands to another
+   * thread. In between, the client is out of its thread's cache but its variants are still running:
+   * without the mark it would still read as usable, and a retry could start a variant on it that
+   * the coming stop might miss.
+   */
+  public synchronized void retire() {
+    stopped = true;
+  }
+
+  /**
+   * Records that an async exchange sent on this client waits to be collected. Collecting it may
+   * still need the client after the exchange left the wire - a GOAWAY retry, an HTTP/1.1 fallback,
+   * with the credentials installed when it was sent - so a held client is never evicted.
+   */
+  public void holdForCollection() {
+    collectionHolds.incrementAndGet();
+  }
+
+  /** Gives back one {@link #holdForCollection()}, once the exchange was collected or dropped. */
+  public void releaseFromCollection() {
+    collectionHolds.updateAndGet(holds -> holds > 0 ? holds - 1 : 0);
+  }
+
+  /** Whether an async exchange sent on this client still waits to be collected. */
+  public boolean isHeldForCollection() {
+    return collectionHolds.get() > 0;
   }
 
   /** Records that a sampler is about to use this client; see {@link #getIdleMillis()}. */
@@ -1852,7 +1899,9 @@ public class HTTP2JettyClient {
    * one failure does not skip the rest, then restore the interrupt status for the caller.
    */
   public void stop() throws Exception {
-    stopped = true;
+    synchronized (this) {
+      stopped = true;
+    }
     boolean interrupted = Thread.interrupted();
     Exception firstFailure = null;
     try {
@@ -1894,7 +1943,8 @@ public class HTTP2JettyClient {
    */
   private synchronized void releaseSharedResources() {
     if (sharedPoolSelectorsHeld > 0) {
-      resizeSharedPool(SHARED_POOL_SELECTORS.addAndGet(-sharedPoolSelectorsHeld));
+      SHARED_POOL_SELECTORS.addAndGet(-sharedPoolSelectorsHeld);
+      resizeSharedPool();
       sharedPoolSelectorsHeld = 0;
     }
     if (sharedSchedulerAcquired) {
@@ -4033,9 +4083,9 @@ public class HTTP2JettyClient {
     // each one holds a pool thread for the life of the connector, which exhausted the shared pool.
     // A JMeter thread drives a handful of connections per origin; one selector serves them all.
     connector.setSelectors(1);
-    if (sharedSchedulerEnabled) {
-      connector.setScheduler(sharedSchedulerForThisClient());
-    }
+    // The shared scheduler is attached in start(), not here: a constructor that fails after this
+    // point (HTTP/3 support that cannot load, for one) hands the caller no client to stop, so a
+    // scheduler use taken here could never be given back.
     connector.setConnectBlocking(false);
     SslContextFactory.Client sslContextFactory = new JMeterJettySslContextFactory();
     connector.setSslContextFactory(sslContextFactory);
@@ -4119,7 +4169,7 @@ public class HTTP2JettyClient {
           }
           sharedMaxThreads = newMaxThreads;
           sharedMinThreads = newMinThreads;
-          resizeSharedPool(SHARED_POOL_SELECTORS.get());
+          resizeSharedPool();
           sharedThreadPool.setMinThreads(newMinThreads);
           lowLevelDebug("Shared thread pool resized to min={}, max={} (requested min={}, max={})",
               sharedMinThreads, sharedMaxThreads, requestedMinThreads, requestedMaxThreads);
@@ -4137,14 +4187,18 @@ public class HTTP2JettyClient {
    * Sizes the shared pool to {@code sharedMaxThreads} worker threads on top of the selector threads
    * the running connectors hold. Threads are still created on demand and reclaimed when idle; this
    * only moves the ceiling, so the workers a test needs are never crowded out by selectors.
+   *
+   * <p>The selector count is read under the lock, not passed in: clients update it concurrently,
+   * and a count read before the lock could be applied after a newer one and leave a ceiling that no
+   * longer covers the running selectors.
    */
-  private static void resizeSharedPool(int selectors) {
+  private static void resizeSharedPool() {
     synchronized (SHARED_POOL_LOCK) {
       QueuedThreadPool pool = sharedThreadPool;
       if (pool == null || sharedMaxThreads <= 0) {
         return;
       }
-      int max = sharedMaxThreads + Math.max(0, selectors);
+      int max = sharedMaxThreads + Math.max(0, SHARED_POOL_SELECTORS.get());
       if (max < pool.getMinThreads()) {
         max = pool.getMinThreads();
       }
@@ -4222,6 +4276,21 @@ public class HTTP2JettyClient {
   /** For tests: selector threads the running connectors hold on the shared pool. */
   static int getSharedPoolSelectors() {
     return SHARED_POOL_SELECTORS.get();
+  }
+
+  /** For tests: the shared pool's ceiling, or -1 while there is no shared pool. */
+  static int getSharedPoolMaxThreads() {
+    synchronized (SHARED_POOL_LOCK) {
+      QueuedThreadPool pool = sharedThreadPool;
+      return pool == null ? -1 : pool.getMaxThreads();
+    }
+  }
+
+  /** For tests: the worker threads the shared pool keeps on top of the selectors. */
+  static int getSharedPoolWorkerThreads() {
+    synchronized (SHARED_POOL_LOCK) {
+      return sharedMaxThreads;
+    }
   }
 
   private void configureTransport(HttpClientTransport transport) {

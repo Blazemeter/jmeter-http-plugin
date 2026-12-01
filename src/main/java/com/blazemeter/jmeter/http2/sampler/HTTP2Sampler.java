@@ -474,7 +474,7 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
           // Published only once the request is really on the wire. If the dispatch throws, the
           // controller must not be left waiting on a listener that nobody will ever complete.
           this.asyncListener = listener;
-          this.asyncClient = client;
+          holdAsyncClient(client);
           // Nothing to report yet: the async controller will hand this sampler back once the
           // response has arrived, and JMeterThread applies post-processors, assertions, listeners
           // and the transaction nesting to the result returned on that turn.
@@ -501,7 +501,7 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
               this.asyncListener.releaseAfterSampleMaterialised();
             }
             this.asyncListener = null;
-            this.asyncClient = null;
+            releaseAsyncClient();
             this.result = null;
             this.pendingCompletionDepth = 0;
             restoreSuppressedPreProcessors();
@@ -623,11 +623,32 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
 
   /**
    * Whether this turn collects an async exchange this sampler sent, with the client that sent it
-   * still running. An idle-evicted client is stopped: the factory gives a running one instead.
+   * still running. The client is held until then, so eviction leaves it alone; one stopped some
+   * other way (the thread finishing) is not used, and the factory gives a running one instead.
    */
   private boolean collectingAsync() {
     return !isSyncRequest() && this.asyncListener != null && this.asyncClient != null
         && !this.asyncClient.isStopped();
+  }
+
+  /**
+   * Keeps {@code client} as the one that sent the pending async exchange, and holds it against
+   * idle eviction until the exchange is collected or dropped: the exchange can leave the wire long
+   * before its completion turn, and collecting it may still need the client for a retry.
+   */
+  private void holdAsyncClient(HTTP2JettyClient client) {
+    releaseAsyncClient();
+    client.holdForCollection();
+    this.asyncClient = client;
+  }
+
+  /** Forgets the client of the pending async exchange and gives back its eviction hold. */
+  private void releaseAsyncClient() {
+    HTTP2JettyClient held = this.asyncClient;
+    this.asyncClient = null;
+    if (held != null) {
+      held.releaseFromCollection();
+    }
   }
 
   protected Request sampleAsync(HTTPSampleResult result, HTTP2FutureResponseListener listener)
@@ -1240,8 +1261,9 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
    * of tenants, rotating hosts) otherwise keep one client per origin per thread until the thread
    * ends.
    *
-   * <p>Never evicts {@code inUse}, the client about to be returned, nor a client with a request
-   * still queued or on the wire - an async exchange sent and not yet collected. Sweeps at most
+   * <p>Never evicts {@code inUse}, the client about to be returned, a client with a request still
+   * queued or on the wire, nor one an async sampler holds for an exchange it has not collected yet,
+   * even when the response already arrived. Sweeps at most
    * every few seconds per thread, so the check costs nothing on the sampling path.
    */
   private static void evictIdleClients(Map<HTTP2ClientKey, HTTP2JettyClient> clients,
@@ -1267,10 +1289,14 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
       HTTP2JettyClient candidate = entry.getValue();
       if (entry.getKey().equals(inUse)
           || candidate.getIdleMillis() < evictAfterMillis
+          || candidate.isHeldForCollection()
           || candidate.hasExchangesInFlight()) {
         continue;
       }
       entries.remove();
+      // Stopped from now on, though the reaper has not run stop() yet: nothing may start one of its
+      // protocol variants in between, or that variant would outlive the stop.
+      candidate.retire();
       LOG.debug("Evicting BlazeMeter HTTP client for {} after {} ms unused",
           entry.getKey().target, candidate.getIdleMillis());
       CLIENT_REAPER.execute(() -> stopEvictedClient(candidate));
@@ -1997,7 +2023,7 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
       }
     }
     this.asyncListener = null;
-    this.asyncClient = null;
+    releaseAsyncClient();
     this.result = null;
     this.pendingCompletionDepth = 0;
     restoreSuppressedPreProcessors();
