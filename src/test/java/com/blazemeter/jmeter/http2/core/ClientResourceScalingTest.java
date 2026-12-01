@@ -55,6 +55,7 @@ public class ClientResourceScalingTest extends HTTP2TestBase {
   private final List<HTTP2Sampler> samplers = new ArrayList<>();
   private final List<HTTP2JettyClient> clients = new ArrayList<>();
   private Server heldResponseServer;
+  private final List<Server> pageServers = new ArrayList<>();
 
   @Before
   public void setUp() throws Exception {
@@ -78,6 +79,9 @@ public class ClientResourceScalingTest extends HTTP2TestBase {
     }
     if (heldResponseServer != null) {
       heldResponseServer.stop();
+    }
+    for (Server pageServer : pageServers) {
+      pageServer.stop();
     }
     for (Map.Entry<String, String> saved : savedProperties.entrySet()) {
       if (saved.getValue() == null) {
@@ -619,6 +623,81 @@ public class ClientResourceScalingTest extends HTTP2TestBase {
     assertSuccessful(other.sample());
 
     assertThat(threadClients()).as("its client was in use until a moment ago").contains(slowClient);
+  }
+
+  /**
+   * A page's embedded resources are fetched while the page's own sample is still running, and
+   * each fetch can sweep the thread's clients. When they come from other origins and take longer
+   * than the eviction period, the page's client must not be evicted under its own sample: it is
+   * held until its result processing ends.
+   */
+  @Test
+  public void aPageClientIsNotEvictedWhileItsEmbeddedResourcesAreFetched() throws Exception {
+    JMeterUtils.setProperty(EVICTION, "300");
+    int otherPort = startHttp2Server();
+    HTTP2Sampler other = httpsSampler(otherPort);
+    assertSuccessful(other.sample());
+    CountDownLatch requestArrived = new CountDownLatch(1);
+    List<Callback> heldResponses = new ArrayList<>();
+    int slowPort = startHeldResponseServer(requestArrived, heldResponses);
+    // A slow resource on one origin, then one on another: fetching the second sweeps the thread's
+    // clients after the first took longer than the period.
+    int pagePort = startPageServer("<html><body>"
+        + "<img src=\"http://localhost:" + slowPort + "/held\">"
+        + "<img src=\"https://" + HOST_NAME + ":" + otherPort + SERVER_PATH_200 + "\">"
+        + "</body></html>");
+    HTTP2Sampler page = new HTTP2Sampler();
+    page.setMethod(HTTPConstants.GET);
+    page.setProtocol("http");
+    page.setDomain("localhost");
+    page.setPort(pagePort);
+    page.setPath("/page");
+    page.setImageParser(true);
+    page.setResponseTimeout(String.valueOf(AWAIT_MILLIS));
+    samplers.add(page);
+    CompletableFuture<Void> answer = CompletableFuture.runAsync(() -> {
+      try {
+        assertThat(requestArrived.await(AWAIT_MILLIS, TimeUnit.MILLISECONDS)).isTrue();
+        Thread.sleep(450);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      synchronized (heldResponses) {
+        heldResponses.forEach(Callback::succeeded);
+      }
+    });
+
+    SampleResult pageResult = page.sample();
+    answer.get(AWAIT_MILLIS, TimeUnit.MILLISECONDS);
+
+    assertSuccessful(pageResult);
+    assertThat(pageResult.getSubResults())
+        .as("the page itself, as JMeter nests it, and its two embedded resources")
+        .hasSize(3)
+        .allMatch(SampleResult::isSuccessful);
+    assertThat(threadClients())
+        .as("the other origin's, the slow origin's and the page's own client, still cached")
+        .hasSize(3);
+  }
+
+  /** A plain HTTP server that answers every request with {@code html}. */
+  private int startPageServer(String html) throws Exception {
+    Server pageServer = new Server();
+    ServerConnector connector = new ServerConnector(pageServer);
+    pageServer.addConnector(connector);
+    pageServer.setHandler(new Handler.Abstract() {
+      @Override
+      public boolean handle(Request request, Response response, Callback callback) {
+        response.setStatus(HttpStatus.OK_200);
+        response.getHeaders().put(org.eclipse.jetty.http.HttpHeader.CONTENT_TYPE,
+            "text/html; charset=UTF-8");
+        org.eclipse.jetty.io.Content.Sink.write(response, true, html, callback);
+        return true;
+      }
+    });
+    pageServer.start();
+    pageServers.add(pageServer);
+    return connector.getLocalPort();
   }
 
   /**

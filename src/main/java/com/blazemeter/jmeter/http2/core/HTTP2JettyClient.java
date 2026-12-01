@@ -1523,7 +1523,8 @@ public class HTTP2JettyClient {
   /**
    * Records that an async exchange sent on this client waits to be collected. Collecting it may
    * still need the client after the exchange left the wire - a GOAWAY retry, an HTTP/1.1 fallback,
-   * with the credentials installed when it was sent - so a held client is never evicted.
+   * with the credentials installed when it was sent - so a held client is never evicted. Also
+   * taken while a response of this client is being processed: see {@link #processSampleResult}.
    */
   public void holdForCollection() {
     collectionHolds.incrementAndGet();
@@ -1545,16 +1546,23 @@ public class HTTP2JettyClient {
   }
 
   /**
-   * Hands a response this client got to the sampler's result processing, recording the use first.
-   * That processing can follow a redirect or fetch embedded resources from other origins, and each
-   * of those may sweep this thread's clients while the sample that used this one is still running:
-   * a use recorded only when the sample began, longer ago than the eviction period, would let that
-   * sweep evict it.
+   * Hands a response this client got to the sampler's result processing, and keeps the client
+   * from being evicted until that processing ends. It can follow a redirect or fetch a page's
+   * embedded resources from other origins, for longer than the eviction period, and each of those
+   * requests may sweep this thread's clients while the sample that used this one is still running.
+   * The same hold an uncollected async exchange takes keeps the sweep away from it, and the use is
+   * recorded again when the processing ends.
    */
   private HTTPSampleResult processSampleResult(HTTP2Sampler sampler, boolean areFollowingRedirect,
                                                int depth, HTTPSampleResult result) {
-    markUsed();
-    return sampler.resultProcessing(areFollowingRedirect, depth, result);
+    holdForCollection();
+    try {
+      markUsed();
+      return sampler.resultProcessing(areFollowingRedirect, depth, result);
+    } finally {
+      releaseFromCollection();
+      markUsed();
+    }
   }
 
   /** How long ago a sampler last asked for this client, in milliseconds. */
