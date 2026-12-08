@@ -38,10 +38,23 @@
     <jetty.version>12.1.11</jetty.version>
     <!-- Matches the log4j that JMeter 5.6.x ships in lib/, which provides the API at runtime. -->
     <log4j.version>2.25.5</log4j.version>
-    <!-- Matches jetty-project ${brotli4j.version} for Jetty 12.1.11 -->
-    <brotli4j.version>1.23.0</brotli4j.version>
+    <!-- Ahead of jetty-project 12.1.11 (1.23.0) for GHSA-x524-jrqf-vwq6; jetty-project 12.1.15+ ships 1.24.0 -->
+    <brotli4j.version>1.24.0</brotli4j.version>
     <checkstyle.skip>false</checkstyle.skip>
   </properties>
+  <dependencyManagement>
+    <dependencies>
+      <!-- Pins brotli4j, service and every native-* to ${brotli4j.version}; without it the
+           brotli4j and service jars stay at the version jetty-compression-brotli declares -->
+      <dependency>
+        <groupId>com.aayushatharva.brotli4j</groupId>
+        <artifactId>brotli4j-bom</artifactId>
+        <version>${brotli4j.version}</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
   <dependencies>
     <dependency>
       <groupId>org.apache.jmeter</groupId>
