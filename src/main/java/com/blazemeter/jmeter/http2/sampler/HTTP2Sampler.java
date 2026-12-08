@@ -9,6 +9,7 @@ import com.blazemeter.jmeter.http2.core.HpackFailureDetector;
 import com.blazemeter.jmeter.http2.core.JMeterSourceAddressResolver;
 import com.blazemeter.jmeter.http2.core.JmeterHttpClientExceptionMapper;
 import com.blazemeter.jmeter.http2.core.ProtocolErrorException;
+import com.blazemeter.jmeter.http2.core.RequestsSentByThread;
 import com.blazemeter.jmeter.http2.core.SampleClock;
 import com.blazemeter.jmeter.http2.util.BzmHttpPluginProperties;
 import com.blazemeter.jmeter.http2.util.Rfc9110Redirects;
@@ -29,8 +30,11 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Predicate;
@@ -88,12 +92,66 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
    */
   private static final OwnThreadLocal CONNECTIONS = new OwnThreadLocal();
 
+  /**
+   * How long a cached client may go unused before its thread stops it ({@code <= 0} disables).
+   * Defaults to the connection idle timeout: by then Jetty has already closed the client's idle
+   * connections, so what eviction releases is threads and memory, not warm connections. What it
+   * does drop is the client's TLS session cache and cached authentication results: a rebuilt
+   * client does a full TLS handshake on its first connections.
+   */
+  private static final String CLIENT_IDLE_EVICTION_PROPERTY =
+      "httpJettyClient.clientIdleEvictionMs";
+  private static final String IDLE_TIMEOUT_PROPERTY = "httpJettyClient.idleTimeout";
+  private static final long DEFAULT_CONNECTION_IDLE_TIMEOUT_MS = 60000;
+  /** Upper bound between two idle sweeps of the same thread's clients. */
+  private static final long MAX_EVICTION_SWEEP_INTERVAL_MS = 5000;
+  /** {@link #LAST_EVICTION_SWEEP} of a thread that has not swept yet. */
+  private static final long NEVER_SWEPT = Long.MIN_VALUE;
+  /**
+   * When each thread last swept its clients, in {@code System.nanoTime()} terms. The last sweep,
+   * not the next one, so a change of the eviction period applies on the very next sample. Starts
+   * as {@link #NEVER_SWEPT}, not as the time of the first read: the first read is the first sweep a
+   * thread is due, often with clients already idle past the period, and it must not be skipped.
+   */
+  private static final ThreadLocal<long[]> LAST_EVICTION_SWEEP =
+      ThreadLocal.withInitial(() -> new long[] {NEVER_SWEPT});
+  /**
+   * Stops evicted clients off the JMeter thread, so a sweep never adds a client's shutdown (its
+   * selector closing, its connections being torn down) to the sample being taken. One daemon thread
+   * created on demand and released when idle.
+   */
+  private static final ThreadPoolExecutor CLIENT_REAPER = newClientReaper();
+  /** Stops of evicted clients handed to the reaper and not finished yet. */
+  private static final java.util.concurrent.atomic.AtomicInteger PENDING_EVICTED_CLIENT_STOPS =
+      new java.util.concurrent.atomic.AtomicInteger();
+  private static final int DEFAULT_MAX_PENDING_EVICTED_CLIENT_STOPS = 64;
+  /** See {@link #reapEvictedClient}; changed only by tests. */
+  private static volatile int maxPendingEvictedClientStops =
+      DEFAULT_MAX_PENDING_EVICTED_CLIENT_STOPS;
+  /** How long the end of a test waits for the reaper to stop the clients evicted before it. */
+  private static final long EVICTED_CLIENTS_STOP_TIMEOUT_MS = 30000;
+  private static final long NO_TEST_END_WAIT_DEADLINE = Long.MIN_VALUE;
+  private static final Object TEST_END_WAIT_LOCK = new Object();
+  /**
+   * When the end of the current test stops waiting for evicted clients, set by the first sampler
+   * whose {@link #testEnded()} runs. JMeter calls it on every sampler of the plan, so the wait is
+   * one budget for the test, not one per sampler: a stop that hangs must not hold the end of a plan
+   * with 40 samplers for 40 times the timeout. Guarded by {@link #TEST_END_WAIT_LOCK}.
+   */
+  private static long testEndWaitDeadlineNanos = NO_TEST_END_WAIT_DEADLINE;
+
   private static final boolean IGNORE_FAILED_EMBEDDED_RESOURCES =
       getPropDefault(
           "httpsampler.ignore_failed_embedded_resources", false); // $NON-NLS-1$
 
   /** How often the concurrent embedded-resources drain checks a pending request for completion. */
   private static final long EMBEDDED_POLL_INTERVAL_MILLIS = 10;
+  /**
+   * How far before a sample's start an instant translated onto its clock can land and still be the
+   * same instant: each translation reads two clocks separately and truncates both to whole
+   * milliseconds (see SampleClock). Anything further back is not this request's completion.
+   */
+  private static final long CLOCK_TRANSLATION_TOLERANCE_MILLIS = 2;
 
   private static final String HTTP1_UPGRADE_PROPERTY = "HTTP2Sampler.http1_upgrade";
   private static final String PROFILE_PROPERTY = "HTTP2Sampler.profile";
@@ -123,12 +181,26 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
   private static final String USER_AGENT = "User-Agent"; // $NON-NLS-1$
   private static final boolean USE_JAVA_REGEX = !getPropDefault(
       "jmeter.regex.engine", "oro").equalsIgnoreCase("oro");
+  /**
+   * Same property, name and default as JMeter's own HttpClient4 sampler: when the Thread Group
+   * simulates a new visitor on each iteration, the connections are closed so the next iteration
+   * opens a new one. Read once, as the core sampler does.
+   */
+  private static final boolean RESET_STATE_ON_THREAD_GROUP_ITERATION =
+      getPropDefault("httpclient.reset_state_on_thread_group_iteration", true);
 
   private final transient Callable<HTTP2JettyClient> clientFactory;
   private final boolean dumpAtThreadEnd =
       BzmHttpPluginProperties.getPropDefault("httpJettyClient.DumpAtThreadEnd", false);
   private boolean syncRequest = true;
   private HTTP2FutureResponseListener asyncListener;
+  /**
+   * The client that sent the exchange {@link #asyncListener} waits for. The completion turn and its
+   * fallbacks use it instead of asking the factory again: with a function in the URL a second
+   * lookup resolves another origin and builds another client, so the exchange would be collected,
+   * and retried, by a client that never sent it.
+   */
+  private transient HTTP2JettyClient asyncClient;
   private int maxBufferSize;
   private int requestTimeout;
   private HTTPSampleResult result;
@@ -398,8 +470,17 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
     // still needs the same object (cookies / request headers already applied) for errorResult —
     // otherwise connect failures rebuild a blank result and assertions on "Cookie Data:" fail.
     HTTPSampleResult preparedResult = null;
+    // The listener of the exchange this turn collects, and when the collection began. The finally
+    // below drops the field before the catch runs, and the catch still needs both to end an error
+    // result when the request failed.
+    HTTP2FutureResponseListener collectedListener = null;
+    OptionalLong collectionStartNanos = OptionalLong.empty();
+    long sentBeforeCollection = 0;
+    // The client this turn sends or collects with, kept for the fallback in the catch below.
+    HTTP2JettyClient sampleClient = null;
     try {
-      HTTP2JettyClient client = clientFactory.call();
+      HTTP2JettyClient client = clientForThisTurn();
+      sampleClient = client;
       LOG.trace("=== Client obtained, proceeding with request ===");
       this.maxBufferSize = client.getMaxBufferSize();
       this.requestTimeout = client.getRequestTimeout();
@@ -417,6 +498,7 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
           // Published only once the request is really on the wire. If the dispatch throws, the
           // controller must not be left waiting on a listener that nobody will ever complete.
           this.asyncListener = listener;
+          holdAsyncClient(client);
           // Nothing to report yet: the async controller will hand this sampler back once the
           // response has arrived, and JMeterThread applies post-processors, assertions, listeners
           // and the transaction nesting to the result returned on that turn.
@@ -424,6 +506,9 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
         } else {
           // If there is a listener, it is processed using the result it had
           preparedResult = this.result;
+          collectedListener = this.asyncListener;
+          collectionStartNanos = OptionalLong.of(System.nanoTime());
+          sentBeforeCollection = RequestsSentByThread.current();
           try {
             int completionDepth = depth > 0 ? depth : pendingCompletionDepth;
             this.result = sampleFromListener(
@@ -440,6 +525,7 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
               this.asyncListener.releaseAfterSampleMaterialised();
             }
             this.asyncListener = null;
+            releaseAsyncClient();
             this.result = null;
             this.pendingCompletionDepth = 0;
             restoreSuppressedPreProcessors();
@@ -459,7 +545,9 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
       }
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
-      return buildErrorResult(e, resolveErrorResult(preparedResult, url, method));
+      return buildErrorResult(e, resolveErrorResult(preparedResult, url, method),
+          collectedListener, collectionStartNanos,
+          sentAgainSince(collectionStartNanos, sentBeforeCollection));
     } catch (Exception e) {
       logSampleFailure(e);
 
@@ -478,7 +566,7 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
       if ((isProtocolErrorCause || isProtocolErrorException)
           && !HpackFailureDetector.indicatesHpackFailure(e)
           && !HpackFailureDetector.indicatesHpackFailure(cause)) {
-        HTTP2JettyClient fallbackClient = resolveClientForFallback();
+        HTTP2JettyClient fallbackClient = resolveClientForFallback(sampleClient);
         // The client owns the resolved answer: it already merges this sampler's own flags with
         // the JMeter properties, and it already turns the fallback off when HTTP/1.1 is disabled.
         // Re-deriving it from properties alone here ignored both, and retried over HTTP/1.1 even
@@ -506,6 +594,12 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
 
             if (fallbackResult != null && fallbackResult.isSuccessful()) {
               LOG.info("HTTP/1.1 fallback succeeded: status={}", fallbackResult.getResponseCode());
+              if (collectionStartNanos.isPresent()) {
+                // Sent again while collecting: the response ended the result when the fallback
+                // got it, and the wait to be collected before it is still not the request's time.
+                holdQueueWaitAsIdle(fallbackResult, collectedListener, collectionStartNanos,
+                    fallbackResult.getEndTime());
+              }
               return fallbackResult;
             } else {
               LOG.warn("HTTP/1.1 fallback returned unsuccessful result");
@@ -516,7 +610,16 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
         }
       }
 
-      return buildErrorResult(e, resolveErrorResult(preparedResult, url, method));
+      return buildErrorResult(e, resolveErrorResult(preparedResult, url, method),
+          collectedListener, collectionStartNanos,
+          sentAgainSince(collectionStartNanos, sentBeforeCollection));
+    } finally {
+      // The use counts until the turn ends, not only from when it began: a sample longer than the
+      // eviction period would otherwise leave a client it just used looking idle since the start,
+      // and the next sweep would evict it with its connections still warm.
+      if (sampleClient != null) {
+        sampleClient.markUsed();
+      }
     }
   }
 
@@ -532,16 +635,65 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
   }
 
   /**
-   * The client that would serve this sampler, or {@code null} when it cannot be obtained. Used
-   * from the failure path, where losing the client means there is nothing left to retry on.
+   * The client to retry this sample on, or {@code null} when it cannot be obtained. Used from the
+   * failure path, where losing the client means there is nothing left to retry on. The client the
+   * sample already used is preferred: asking the factory again re-reads the URL, which with a
+   * function in it can name another origin and build another client.
    */
-  private HTTP2JettyClient resolveClientForFallback() {
+  private HTTP2JettyClient resolveClientForFallback(HTTP2JettyClient sampleClient) {
+    if (sampleClient != null && !sampleClient.isStopped()) {
+      return sampleClient;
+    }
     try {
       return clientFactory.call();
     } catch (Exception e) {
       LOG.error("Could not obtain the client to evaluate the HTTP/1.1 fallback", e);
       return null;
     }
+  }
+
+  /**
+   * Whether this turn collects an async exchange this sampler sent, with the client that sent it
+   * still running. The client is held until then, so eviction leaves it alone; one stopped some
+   * other way (the thread finishing) is not used, and the factory gives a running one instead.
+   */
+  private boolean collectingAsync() {
+    return !isSyncRequest() && this.asyncListener != null && this.asyncClient != null
+        && !this.asyncClient.isStopped();
+  }
+
+  /**
+   * Keeps {@code client} as the one that sent the pending async exchange, and holds it against
+   * idle eviction until the exchange is collected or dropped: the exchange can leave the wire long
+   * before its completion turn, and collecting it may still need the client for a retry.
+   */
+  private void holdAsyncClient(HTTP2JettyClient client) {
+    releaseAsyncClient();
+    client.holdForCollection();
+    this.asyncClient = client;
+  }
+
+  /** Forgets the client of the pending async exchange and gives back its eviction hold. */
+  private void releaseAsyncClient() {
+    HTTP2JettyClient held = this.asyncClient;
+    this.asyncClient = null;
+    if (held != null) {
+      held.releaseFromCollection();
+    }
+  }
+
+  /**
+   * The client this turn sends or collects with. A collecting turn uses the client that sent the
+   * exchange and, since that skips {@link #getClient()}, records the use itself: otherwise the
+   * client's last use would still be the dispatch, and a request plus its wait for collection that
+   * outlast the eviction period would get a client that was just used evicted on the next sweep.
+   */
+  private HTTP2JettyClient clientForThisTurn() throws Exception {
+    if (collectingAsync()) {
+      this.asyncClient.markUsed();
+      return this.asyncClient;
+    }
+    return clientFactory.call();
   }
 
   protected Request sampleAsync(HTTPSampleResult result, HTTP2FutureResponseListener listener)
@@ -556,7 +708,7 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
                                                 boolean areFollowingRedirect,
                                                 int depth, HTTP2FutureResponseListener listener)
       throws Exception {
-    HTTP2JettyClient client = clientFactory.call();
+    HTTP2JettyClient client = clientForThisTurn();
     return client.sampleFromListener(this, result, areFollowingRedirect,
         depth, listener);
   }
@@ -569,26 +721,110 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
     return result;
   }
 
-  private HTTPSampleResult buildErrorResult(Exception e, HTTPSampleResult result) {
+  /**
+   * @param collectedListener   the listener of the async exchange this turn collected, or
+   *                            {@code null}
+   * @param collectionStartNanos when this turn began collecting it, or empty when the failure came
+   *                            before any collection began
+   * @param sentAgain           whether collecting it sent the request again
+   * @see #endFailedResult
+   */
+  private HTTPSampleResult buildErrorResult(Exception e, HTTPSampleResult result,
+                                            HTTP2FutureResponseListener collectedListener,
+                                            OptionalLong collectionStartNanos,
+                                            boolean sentAgain) {
     if (result.getStartTime() == 0) {
       result.sampleStart();
     }
+    HTTP2FutureResponseListener listener =
+        collectedListener != null ? collectedListener : this.asyncListener;
     if (result.getEndTime() == 0) {
-      // On this result's own clock: its start came from sampleStart(), and the listener records the
-      // exchange on the wall clock. See SampleClock.
-      long responseEnd = Objects.isNull(this.asyncListener)
-          ? 0
-          : this.asyncListener.getResponseEndOn(result);
-      if (responseEnd > 0) {
-        result.setEndTime(responseEnd);
-      } else {
-        result.sampleEnd();
-      }
+      endFailedResult(result, listener, collectionStartNanos, sentAgain);
+    } else if (sentAgain) {
+      // A fallback sent while collecting got a response and ended the result with it, but it was
+      // not a successful one, so the failure is still reported. That end is when the last attempt
+      // really finished; the wait to be collected before it is still not the request's time.
+      holdQueueWaitAsIdle(result, listener, collectionStartNanos, result.getEndTime());
     }
     Throwable failure =
         JmeterHttpClientExceptionMapper.forSampleResult(e, getAutoRedirects(), result.getURL());
     attachConnectAttempts(failure, result);
     return errorResult(failure, result);
+  }
+
+  /** Whether the current thread sent any request since a collection that began, if one did. */
+  private static boolean sentAgainSince(OptionalLong collectionStartNanos, long sentBefore) {
+    return collectionStartNanos.isPresent() && RequestsSentByThread.current() != sentBefore;
+  }
+
+  /**
+   * Ends a failed result when the request really failed, and keeps the time it waited to be
+   * collected out of its elapsed time.
+   *
+   * <p>A failed async request is collected on a later turn, behind the slower requests queued ahead
+   * of it in the async controller, possibly long after it failed - and that wait is not the
+   * request's time. What the collection does after it may be: the client can send the request
+   * again (a GOAWAY retry, the HTTP/1.1 fallbacks, ...) and only give up once those attempts fail
+   * too. So:
+   * <ul>
+   *   <li>When nothing was sent again, the result ends when the exchange did.</li>
+   *   <li>Otherwise it ends now, when the last attempt failed, and the wait goes into
+   *   {@code idleTime} - the field JMeter subtracts from {@code end - start}, and the one
+   *   {@code HTTP2Controller} keeps a parent's pauses in. Moving the end back by the wait instead
+   *   gave the same elapsed time but an end that never happened, and the controller, which spans
+   *   its parent sample up to the latest child end, reported the parent short by it.</li>
+   * </ul>
+   * Whether anything was sent again comes from {@link RequestsSentByThread}, which counts every
+   * request the collecting thread sends, rather than from each path that sends one having to
+   * report it. How long the collection took cannot tell: the failure path's own logging alone can
+   * take longer than a retry to a refused port.
+   */
+  private static void endFailedResult(HTTPSampleResult result,
+                                      HTTP2FutureResponseListener listener,
+                                      OptionalLong collectionStartNanos, boolean sentAgain) {
+    OptionalLong exchangeEndNanos =
+        listener == null ? OptionalLong.empty() : listener.getResponseEndNanos();
+    if (!exchangeEndNanos.isPresent()) {
+      result.sampleEnd();
+      return;
+    }
+    long start = result.getStartTime();
+    if (!sentAgain) {
+      // On this result's own clock: its start came from sampleStart(), and the listener records
+      // the exchange on the wall clock. See SampleClock.
+      long exchangeEnd = listener.getResponseEndOn(result);
+      if (exchangeEnd >= start - CLOCK_TRANSLATION_TOLERANCE_MILLIS) {
+        // A failure within a millisecond of the start can translate to just before it; that is
+        // the translation, not the request.
+        result.setEndTime(Math.max(exchangeEnd, start));
+      } else {
+        result.sampleEnd();
+      }
+      return;
+    }
+    holdQueueWaitAsIdle(result, listener, collectionStartNanos, result.currentTimeInMillis());
+  }
+
+  /**
+   * Ends a result that was sent again while being collected at {@code end}, holding the time it
+   * waited to be collected as idle time. See
+   * {@link HTTP2FutureResponseListener#endHoldingQueueWaitAsIdle}.
+   *
+   * <p>Also for a result a fallback already ended with the response it got: that end stays, since
+   * it is when the last attempt finished, but the wait before the collection is no more the
+   * request's time than when the fallback threw.
+   */
+  private static void holdQueueWaitAsIdle(HTTPSampleResult result,
+                                          HTTP2FutureResponseListener listener,
+                                          OptionalLong collectionStartNanos, long end) {
+    if (listener == null) {
+      result.setEndTime(end);
+      return;
+    }
+    // Something was sent again, so a collection began: the turn that collects is the one that
+    // sends again.
+    listener.endHoldingQueueWaitAsIdle(result, collectionStartNanos.orElseGet(System::nanoTime),
+        end);
   }
 
   /**
@@ -602,6 +838,9 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
    * <p>The recorder keeps its attempts on the wall clock, so the sample's own start is converted
    * before being used to select them: comparing the two clocks directly dropped attempts of this
    * very sample, or picked up attempts of the previous one, by however far apart the clocks were.
+   * The converted start is still only exact to the truncation of each reading, and can land a
+   * millisecond after it really was: a refused connection to a loopback address fails within that
+   * millisecond, so the start is moved back by the translation tolerance rather than drop it.
    * See {@link SampleClock}.
    */
   private void attachConnectAttempts(Throwable failure, HTTPSampleResult result) {
@@ -611,15 +850,22 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
     try {
       HTTP2JettyClient client = CONNECTIONS.get().get(buildConnectionKey());
       if (client != null) {
-        long sampleStart = result.getStartTime();
-        client.attachConnectAttempts(failure, result.getURL(),
-            // 0 is the recorder's "everything held", and must stay a 0 rather than become the
-            // distance between the clocks.
-            sampleStart == 0 ? 0 : SampleClock.toWallClock(result, sampleStart));
+        client.attachConnectAttempts(failure, result.getURL(), connectAttemptsSince(result));
       }
     } catch (Exception ignored) {
       // Diagnostics must never replace the failure the sample is actually reporting.
     }
+  }
+
+  /** The wall-clock time from which connection attempts belong to {@code result}'s sample. */
+  @VisibleForTesting
+  static long connectAttemptsSince(SampleResult result) {
+    long sampleStart = result.getStartTime();
+    // 0 is the recorder's "everything held", and must stay a 0 rather than become the distance
+    // between the clocks.
+    return sampleStart == 0
+        ? 0
+        : SampleClock.toWallClock(result, sampleStart) - CLOCK_TRANSLATION_TOLERANCE_MILLIS;
   }
 
   /**
@@ -737,6 +983,9 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
         listener.cancel(true);
       }
       subres.addSubResult(embeddedTimeoutErrorResult(embedded, startedAtNanos));
+      // After the result, which reads the listener: the child is discarded here, and it still
+      // holds its client against eviction until its pending state is cleared.
+      embedded.clearPendingSampleState();
     }
     setParentSampleSuccess(subres, false);
   }
@@ -923,8 +1172,15 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
     }
   }
 
-  private HTTP2JettyClient buildClient() throws Exception {
-    HTTP2ClientKey connectionKey = buildConnectionKey();
+  /**
+   * Builds the client for {@code connectionKey} and caches it under that same key. The key is the
+   * one the caller just failed to find: reading the URL again here re-ran any function in it
+   * (JMeter 5.6 executes a function on every read unless {@code function.cache.per.iteration} is
+   * set), so a {@code ${__Random(...)}} host or port gave a different key, and when that key
+   * already had a client the {@code put} replaced it without stopping it - a client, and its
+   * threads, nobody could reach or stop any more (issue #169).
+   */
+  private HTTP2JettyClient buildClient(HTTP2ClientKey connectionKey) throws Exception {
     // Resolved before the client exists: a bad source address must fail the sample without
     // leaving an orphaned client behind, and it is the cheapest thing here to get wrong.
     InetAddress sourceAddress = resolveSourceAddress();
@@ -1038,8 +1294,175 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
   private HTTP2JettyClient getClient() throws Exception {
     Map<HTTP2ClientKey, HTTP2JettyClient> clients = CONNECTIONS.get();
     HTTP2ClientKey key = buildConnectionKey();
-    return clients.containsKey(key) ? clients.get(key)
-        : buildClient();
+    evictIdleClients(clients, key);
+    HTTP2JettyClient client = clients.containsKey(key) ? clients.get(key)
+        : buildClient(key);
+    client.markUsed();
+    return client;
+  }
+
+  /**
+   * Releases this thread's clients that have not been used for the eviction period, the way a
+   * garbage collector reclaims what is no longer reachable: a client that keeps being used stays
+   * warm, one that is not is stopped and its threads and memory go back, and it is simply built
+   * again if the thread comes back to that origin. Long runs that keep reaching new origins (a CSV
+   * of tenants, rotating hosts) otherwise keep one client per origin per thread until the thread
+   * ends.
+   *
+   * <p>Never evicts {@code inUse}, the client about to be returned, a client with a request still
+   * queued or on the wire, nor one an async sampler holds for an exchange it has not collected yet,
+   * even when the response already arrived. Sweeps at most
+   * every few seconds per thread, so the check costs nothing on the sampling path.
+   */
+  private static void evictIdleClients(Map<HTTP2ClientKey, HTTP2JettyClient> clients,
+                                       HTTP2ClientKey inUse) {
+    if (clients.size() <= 1) {
+      return;
+    }
+    long evictAfterMillis = clientIdleEvictionMillis();
+    if (evictAfterMillis <= 0) {
+      return;
+    }
+    long[] lastSweep = LAST_EVICTION_SWEEP.get();
+    long now = System.nanoTime();
+    long sweepIntervalNanos = TimeUnit.MILLISECONDS.toNanos(
+        Math.min(MAX_EVICTION_SWEEP_INTERVAL_MS, Math.max(1, evictAfterMillis / 2)));
+    if (lastSweep[0] != NEVER_SWEPT && now - lastSweep[0] < sweepIntervalNanos) {
+      return;
+    }
+    lastSweep[0] = now;
+    Iterator<Map.Entry<HTTP2ClientKey, HTTP2JettyClient>> entries = clients.entrySet().iterator();
+    while (entries.hasNext()) {
+      Map.Entry<HTTP2ClientKey, HTTP2JettyClient> entry = entries.next();
+      HTTP2JettyClient candidate = entry.getValue();
+      if (entry.getKey().equals(inUse)
+          || candidate.getIdleMillis() < evictAfterMillis
+          || candidate.isHeldForCollection()
+          || candidate.hasExchangesInFlight()) {
+        continue;
+      }
+      entries.remove();
+      // Stopped from now on, though the reaper has not run stop() yet: nothing may start one of its
+      // protocol variants in between, or that variant would outlive the stop.
+      candidate.retire();
+      LOG.debug("Evicting BlazeMeter HTTP client for {} after {} ms unused",
+          entry.getKey().target, candidate.getIdleMillis());
+      reapEvictedClient(candidate);
+    }
+  }
+
+  /**
+   * Hands an evicted client to the reaper, or stops it on this thread when the reaper already has
+   * {@link #maxPendingEvictedClientStops} stops waiting. One reaper serves every JMeter thread:
+   * when clients are evicted faster than it stops them, its queue would keep growing, each queued
+   * client still running with its selectors and buffers. Past the limit, the thread that evicts
+   * pays the stop itself, before its own request, so the clients waiting to be stopped never pass
+   * the limit.
+   */
+  private static void reapEvictedClient(HTTP2JettyClient client) {
+    if (PENDING_EVICTED_CLIENT_STOPS.incrementAndGet() > maxPendingEvictedClientStops) {
+      PENDING_EVICTED_CLIENT_STOPS.decrementAndGet();
+      stopEvictedClient(client);
+      return;
+    }
+    try {
+      CLIENT_REAPER.execute(() -> {
+        try {
+          stopEvictedClient(client);
+        } finally {
+          PENDING_EVICTED_CLIENT_STOPS.decrementAndGet();
+        }
+      });
+    } catch (RuntimeException e) {
+      PENDING_EVICTED_CLIENT_STOPS.decrementAndGet();
+      stopEvictedClient(client);
+    }
+  }
+
+  @VisibleForTesting
+  static int getPendingEvictedClientStops() {
+    return PENDING_EVICTED_CLIENT_STOPS.get();
+  }
+
+  private static void stopEvictedClient(HTTP2JettyClient client) {
+    try {
+      client.stop();
+    } catch (Exception e) {
+      if (HTTP2JettyClient.isExpectedShutdownException(e)) {
+        LOG.debug("Evicted BlazeMeter HTTP client stopped with: {}", e.toString());
+      } else {
+        LOG.warn("Error while stopping an evicted BlazeMeter HTTP client", e);
+      }
+    }
+  }
+
+  @VisibleForTesting
+  static long clientIdleEvictionMillis() {
+    String configured = BzmHttpPluginProperties.getPropDefault(CLIENT_IDLE_EVICTION_PROPERTY, null);
+    if (configured == null || configured.trim().isEmpty()) {
+      configured = BzmHttpPluginProperties.getPropDefault(IDLE_TIMEOUT_PROPERTY,
+          String.valueOf(DEFAULT_CONNECTION_IDLE_TIMEOUT_MS));
+    }
+    try {
+      return Long.parseLong(configured.trim());
+    } catch (NumberFormatException e) {
+      return DEFAULT_CONNECTION_IDLE_TIMEOUT_MS;
+    }
+  }
+
+  /**
+   * Waits, up to {@code timeoutMillis}, for the reaper to stop every client evicted so far. Threads
+   * stop their own clients when they finish, but an evicted client waits in the reaper's queue
+   * with its selectors and buffers until its turn comes; without this, the end of a test could
+   * leave some of them running, which in the GUI outlives the test until the reaper gets to them.
+   *
+   * <p>The reaper runs one task at a time in order, so a marker task completes only after every
+   * stop queued before it. The marker is queued even when the reaper looks idle: an empty queue
+   * and no active task is no barrier, since a worker that has just taken a stop from the queue
+   * does not count as active until it starts running it.
+   *
+   * @return whether every stop queued before the call finished in time.
+   */
+  /** What is left of this test's wait for evicted clients, starting it on the first call. */
+  private static long remainingTestEndWaitMillis() {
+    synchronized (TEST_END_WAIT_LOCK) {
+      long now = System.nanoTime();
+      if (testEndWaitDeadlineNanos == NO_TEST_END_WAIT_DEADLINE) {
+        testEndWaitDeadlineNanos =
+            now + TimeUnit.MILLISECONDS.toNanos(EVICTED_CLIENTS_STOP_TIMEOUT_MS);
+      }
+      return TimeUnit.NANOSECONDS.toMillis(testEndWaitDeadlineNanos - now);
+    }
+  }
+
+  @VisibleForTesting
+  static boolean awaitEvictedClientsStopped(long timeoutMillis) {
+    java.util.concurrent.Future<?> marker = CLIENT_REAPER.submit(() -> { });
+    try {
+      marker.get(timeoutMillis, TimeUnit.MILLISECONDS);
+      return true;
+    } catch (TimeoutException e) {
+      LOG.warn("Evicted BlazeMeter HTTP clients still stopping after {} ms; {} left in the queue",
+          timeoutMillis, CLIENT_REAPER.getQueue().size());
+      return false;
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return false;
+    } catch (java.util.concurrent.ExecutionException e) {
+      // The marker does nothing, so it cannot fail; the stops before it log their own failures.
+      return true;
+    }
+  }
+
+  private static ThreadPoolExecutor newClientReaper() {
+    ThreadPoolExecutor reaper = new ThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS,
+        new LinkedBlockingQueue<>(), runnable -> {
+          Thread thread = new Thread(runnable, "http2-client-reaper");
+          thread.setDaemon(true);
+          return thread;
+        });
+    reaper.allowCoreThreadTimeOut(true);
+    return reaper;
   }
 
   /**
@@ -1628,11 +2051,9 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
    */
   private void abortPendingEmbeddedRequests(List<TestElement> samplers) {
     for (TestElement element : samplers) {
-      HTTP2FutureResponseListener listener =
-          ((HTTP2Sampler) element).getFutureResponseListener();
-      if (listener != null && !listener.isDone() && !listener.isCancelled()) {
-        listener.cancel(true);
-      }
+      // Cancels a request still in flight and gives back the child's hold on its client, which
+      // would otherwise keep that client from ever being evicted.
+      ((HTTP2Sampler) element).clearPendingSampleState();
     }
     samplers.clear();
   }
@@ -1691,6 +2112,8 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
         samplers.remove(0);
         listener.cancel(true);
         subres.addSubResult(embeddedTimeoutErrorResult(embeddedSampler, startNanos));
+        // After the result, which reads the listener: gives back the child's hold on its client.
+        embeddedSampler.clearPendingSampleState();
         setParentSampleSuccess(subres, false);
         return false;
       }
@@ -1725,6 +2148,7 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
       }
     }
     this.asyncListener = null;
+    releaseAsyncClient();
     this.result = null;
     this.pendingCompletionDepth = 0;
     restoreSuppressedPreProcessors();
@@ -1852,8 +2276,20 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
   }
 
   @Override
+  public void testStarted() {
+    super.testStarted();
+    synchronized (TEST_END_WAIT_LOCK) {
+      testEndWaitDeadlineNanos = NO_TEST_END_WAIT_DEADLINE;
+    }
+  }
+
+  @Override
   public void testEnded() {
     super.testEnded();
+    long remainingMillis = remainingTestEndWaitMillis();
+    if (remainingMillis > 0) {
+      awaitEvictedClientsStopped(remainingMillis);
+    }
     HTTP2JettyClient.clearStaticProtocolCaches();
     System.gc(); // Force free memory
   }
@@ -1867,6 +2303,13 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
     closeConnections();
   }
 
+  /**
+   * New-user iteration reset, matching what JMeter itself drops when "Same user on each iteration"
+   * is unchecked: cookies and cache (JMeter's own managers), the authentication state, and the
+   * connections, so the next iteration opens a new one. Jetty's byte buffer pool is deliberately
+   * left alone: buffers are reset on release so they carry no user state, and clearing a live pool
+   * corrupts it - see {@link HTTP2JettyClient#closeIdleConnections()}.
+   */
   private void clearUserStores() {
     Map<HTTP2ClientKey, HTTP2JettyClient> clients = CONNECTIONS.get();
     for (HTTP2JettyClient client : clients.values()) {
@@ -1874,7 +2317,9 @@ public class HTTP2Sampler extends HTTPSamplerBase implements LoopIterationListen
         client.clearCookies();
         client.clearAuthenticationResults();
         client.clearAuthentications();
-        client.clearBufferPool();
+        if (RESET_STATE_ON_THREAD_GROUP_ITERATION) {
+          client.closeIdleConnections();
+        }
       } catch (Exception e) {
         LOG.error("Error while cleaning user store", e);
       }
