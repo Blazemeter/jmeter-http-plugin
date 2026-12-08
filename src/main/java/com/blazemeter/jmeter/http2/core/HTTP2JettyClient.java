@@ -150,6 +150,8 @@ import org.eclipse.jetty.util.component.LifeCycle;
 import org.eclipse.jetty.util.compression.InflaterPool;
 import org.eclipse.jetty.util.ssl.SslContextFactory;
 import org.eclipse.jetty.util.thread.QueuedThreadPool;
+import org.eclipse.jetty.util.thread.ScheduledExecutorScheduler;
+import org.eclipse.jetty.util.thread.Scheduler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -240,6 +242,22 @@ public class HTTP2JettyClient {
   private static volatile Executor sharedExecutor;
   private static volatile int sharedMaxThreads = -1;
   private static volatile int sharedMinThreads = -1;
+  /**
+   * Selector threads currently held by started connectors that run on the shared pool. A selector
+   * occupies one pool thread for as long as its connector runs, so the shared pool is sized as
+   * {@code sharedMaxThreads} worker threads <em>plus</em> these, instead of letting the selectors
+   * eat the worker budget: with a fixed maximum, Jetty's thread budget refused to start any new
+   * client once the selectors alone reached it ("Insufficient configured threads").
+   */
+  private static final AtomicInteger SHARED_POOL_SELECTORS = new AtomicInteger();
+  private static final String SHARED_POOL_MAX_THREADS_PROPERTY = "httpJettyClient.sharedMaxThreads";
+  private static final int DEFAULT_SHARED_POOL_MAX_THREADS = 500;
+  private static final Object SHARED_SCHEDULER_LOCK = new Object();
+  private static final String SHARED_SCHEDULER_NAME = "http2-scheduler";
+  /** Guarded by {@link #SHARED_SCHEDULER_LOCK}. */
+  private static ScheduledExecutorScheduler sharedScheduler;
+  /** Live clients that took the shared scheduler. Guarded by {@link #SHARED_SCHEDULER_LOCK}. */
+  private static int sharedSchedulerUsers;
   private static final Object HAPPY_EYEBALLS_LOCK = new Object();
   private static final AtomicInteger HAPPY_EYEBALLS_CLIENTS = new AtomicInteger(0);
   private static volatile ScheduledExecutorService happyEyeballsScheduler;
@@ -267,6 +285,8 @@ public class HTTP2JettyClient {
   private int maxBufferSize = -1;
   private int maxThreads = 5;
   private boolean maxThreadsConfigured = false;
+  /** Worker threads of the shared pool; see {@link #resolveSharedPoolMaxThreads()}. */
+  private int sharedPoolMaxThreads = DEFAULT_SHARED_POOL_MAX_THREADS;
   private int minThreads = 1;
   private int maxRequestsQueuedPerDestination = Short.MAX_VALUE;
   private int maxConnectionsPerDestination = 100;
@@ -274,10 +294,32 @@ public class HTTP2JettyClient {
   private int byteBufferPoolFactor = 4;
   private int maxConcurrentPushedStreams = 100;
   private int maxRequestsPerConnection = 100;
-  // Off by default, matching httpJettyClient.sharedThreadPool; the property opts in. The field used
-  // to initialise to true, which only ever applied on a path that skipped loadProperties and made
-  // the intended default ambiguous to read.
-  private boolean sharedThreadPoolEnabled = false;
+  // On by default, matching httpJettyClient.sharedThreadPool; the property opts out. One pool for
+  // every client, with one selector per running connector accounted for on top of the worker
+  // threads (see resizeSharedPool): a pool per client cost a selector plus idle workers for each
+  // of the clients a thread keeps per origin (issue #169).
+  private boolean sharedThreadPoolEnabled = true;
+  /**
+   * Start each protocol-variant {@link HttpClient} on first use instead of all of them in
+   * {@link #start()}. Every started client runs its own selector (and, without the shared pool, its
+   * own thread pool), while plain HTTPS traffic only ever uses one of the five.
+   */
+  private boolean lazyClientStart = true;
+  /** One timer for every client instead of a scheduler thread per {@link HttpClient}. */
+  private boolean sharedSchedulerEnabled = true;
+  /** Guarded by {@code this}; whether {@link #stop()} still has to give the scheduler back. */
+  private boolean sharedSchedulerAcquired = false;
+  /** Guarded by {@code this}; shared-pool selectors this client's started clients hold. */
+  private int sharedPoolSelectorsHeld = 0;
+  /** When a sampler last asked for this client; read by the per-thread idle eviction. */
+  private volatile long lastUsedNanos = System.nanoTime();
+  /**
+   * Set once {@link #stop()} begins, or when the client is retired for eviction; a stopped client
+   * is never handed out again and starts no protocol variant. Written under {@code this}.
+   */
+  private volatile boolean stopped = false;
+  /** Async exchanges sent on this client and not collected yet; see {@link #holdForCollection}. */
+  private final AtomicInteger collectionHolds = new AtomicInteger();
 
   // Experimental HTTP/2 SETTINGS frame configuration
   // These can be adjusted via properties to fix protocol_error with specific servers
@@ -1001,10 +1043,12 @@ public class HTTP2JettyClient {
             "httpJettyClient.idleTimeout",
             String.valueOf(idleTimeout)));
     sharedThreadPoolEnabled =
-        BzmHttpPluginProperties.getPropDefault("httpJettyClient.sharedThreadPool", false);
-    if (sharedThreadPoolEnabled && !maxThreadsConfigured) {
-      maxThreads = 500;
-    }
+        BzmHttpPluginProperties.getPropDefault("httpJettyClient.sharedThreadPool", true);
+    sharedPoolMaxThreads = resolveSharedPoolMaxThreads();
+    lazyClientStart =
+        BzmHttpPluginProperties.getPropDefault("httpJettyClient.lazyClientStart", true);
+    sharedSchedulerEnabled =
+        BzmHttpPluginProperties.getPropDefault("httpJettyClient.sharedScheduler", true);
     quicMaxIdleTimeout = Integer
         .parseInt(BzmHttpPluginProperties.getPropDefault("httpJettyClient.quicMaxIdleTimeout",
             String.valueOf(quicMaxIdleTimeout)));
@@ -1306,51 +1350,267 @@ public class HTTP2JettyClient {
     }
   }
 
+  /**
+   * Makes this client ready to send. With {@code lazyClientStart} (the default) no protocol-variant
+   * {@link HttpClient} is started here: each one is started by {@link #started} the first time a
+   * request is built on it, so a client that only ever speaks HTTPS runs one selector instead of
+   * five. With it off, every variant is started now, as before.
+   *
+   * <p>If a variant fails to start, the whole client is stopped before the failure is thrown, so it
+   * never leaves running selectors, shared-resource registrations or Happy Eyeballs users behind a
+   * client the caller is about to discard.
+   */
   public void start() throws Exception {
+    synchronized (this) {
+      stopped = false;
+    }
+    attachSharedScheduler();
     if (!heExecutorsRegistered) {
-      ensureHappyEyeballsExecutors();
-      HAPPY_EYEBALLS_CLIENTS.incrementAndGet();
+      registerHappyEyeballsUser();
       heExecutorsRegistered = true;
     }
-    if (!httpClient.isStarted()) {
-      lowLevelDebug("Starting HttpClient: name={}, http1UpgradeRequired={}",
-          httpClient.getName(), http1UpgradeRequired);
-      blockServiceLoaderDecoders(httpClient);
-      httpClient.start();
-      CustomWwwAuthenticationProtocolHandler.install(httpClient);
-      lowLevelDebug("HttpClient started successfully");
-    } else {
-      lowLevelDebug("HttpClient already started");
+    if (lazyClientStart) {
+      return;
     }
-    if (httpClientNoH3 != httpClient && !httpClientNoH3.isStarted()) {
-      lowLevelDebug("Starting HttpClient (no HTTP/3): name={}", httpClientNoH3.getName());
-      blockServiceLoaderDecoders(httpClientNoH3);
-      httpClientNoH3.start();
-      CustomWwwAuthenticationProtocolHandler.install(httpClientNoH3);
-      lowLevelDebug("HttpClient (no HTTP/3) started successfully");
+    try {
+      for (HttpClient client : httpClients()) {
+        started(client);
+      }
+    } catch (Exception e) {
+      try {
+        stop();
+      } catch (Exception stopFailure) {
+        e.addSuppressed(stopFailure);
+      }
+      throw e;
     }
-    if (!httpClientHttp1Only.isStarted()) {
-      lowLevelDebug("Starting HttpClient (HTTP/1.1 only): name={}", httpClientHttp1Only.getName());
-      blockServiceLoaderDecoders(httpClientHttp1Only);
-      httpClientHttp1Only.start();
-      CustomWwwAuthenticationProtocolHandler.install(httpClientHttp1Only);
-      lowLevelDebug("HttpClient (HTTP/1.1 only) started successfully");
+  }
+
+  /**
+   * Returns {@code client}, started. Every request is built on a client obtained through here,
+   * which is what lets {@link #start()} leave the protocol variants stopped until they are needed.
+   *
+   * <p>Synchronized because requests are not only built on the JMeter thread: the HTTP/3 race and
+   * the GOAWAY / fallback retries build theirs on Jetty and Happy Eyeballs threads. A client that
+   * fails to start is stopped again before the failure is thrown, so it holds no selector.
+   *
+   * <p>Refuses once the client is stopped or retired: a retry still running on a Jetty thread
+   * would otherwise start a variant of a client its owner already let go, and nobody would ever
+   * stop it again. {@link #stop()} and {@link #retire()} set the flag under the same lock, so a
+   * start in progress finishes first and the stop that follows takes that variant down too.
+   */
+  private synchronized HttpClient started(HttpClient client) throws Exception {
+    if (stopped) {
+      throw new IllegalStateException(
+          "BlazeMeter HTTP client " + httpClient.getName() + " is stopped");
     }
-    if (!httpClientH2cPrior.isStarted()) {
-      lowLevelDebug("Starting HttpClient (H2C prior knowledge): name={}",
-          httpClientH2cPrior.getName());
-      blockServiceLoaderDecoders(httpClientH2cPrior);
-      httpClientH2cPrior.start();
-      CustomWwwAuthenticationProtocolHandler.install(httpClientH2cPrior);
-      lowLevelDebug("HttpClient (H2C prior knowledge) started successfully");
+    if (client.isStarted()) {
+      return client;
     }
-    if (!httpClientH2cUpgrade.isStarted()) {
-      lowLevelDebug("Starting HttpClient (H2C upgrade): name={}", httpClientH2cUpgrade.getName());
-      blockServiceLoaderDecoders(httpClientH2cUpgrade);
-      httpClientH2cUpgrade.start();
-      CustomWwwAuthenticationProtocolHandler.install(httpClientH2cUpgrade);
-      lowLevelDebug("HttpClient (H2C upgrade) started successfully");
+    if (client == httpClientNoH3 && httpClient != httpClientNoH3 && !httpClient.isStarted()) {
+      // The no-HTTP/3 client speaks HTTP/2 through the main client's HTTP2Client, which lives on
+      // the main connector. Starting it first starts that connector, and the main client can then
+      // never start: its transport configures the connector on start, and Jetty refuses to
+      // configure a running one. So the main client goes first, the order an eager start used.
+      started(httpClient);
     }
+    lowLevelDebug("Starting HttpClient on first use: name={}", client.getName());
+    // Make room before starting: a selector that finds no free thread on the shared pool queues
+    // its own loop behind the requests it is meant to serve. Which connectors a start brings up
+    // is the transports' business (the no-HTTP/3 client also starts the main connector, through
+    // the HTTP2Client the two share), so room is made for every connector not running yet and
+    // trimmed to the ones that did start.
+    reserveSharedPoolSelectors(connectorsSelectors(false));
+    try {
+      blockServiceLoaderDecoders(client);
+      client.start();
+      CustomWwwAuthenticationProtocolHandler.install(client);
+      return client;
+    } catch (Exception e) {
+      // A start that throws leaves the client FAILED, not STOPPED; stopClient stops that too.
+      Exception cleanupFailure = stopClient(client, null);
+      if (cleanupFailure != null) {
+        e.addSuppressed(cleanupFailure);
+        if (cleanupFailure instanceof InterruptedException) {
+          // stopClient cleared it so a stop() loop could go on; nothing here restores it later.
+          Thread.currentThread().interrupt();
+        }
+      }
+      throw e;
+    } finally {
+      reserveSharedPoolSelectors(0);
+    }
+  }
+
+  /**
+   * Holds {@code extra} selector threads on the shared pool on top of the ones this client's
+   * running connectors use, and resizes the pool by the difference with what it held before.
+   */
+  private synchronized void reserveSharedPoolSelectors(int extra) {
+    if (!sharedThreadPoolEnabled) {
+      return;
+    }
+    int held = connectorsSelectors(true) + extra;
+    int delta = held - sharedPoolSelectorsHeld;
+    if (delta != 0) {
+      sharedPoolSelectorsHeld = held;
+      SHARED_POOL_SELECTORS.addAndGet(delta);
+      resizeSharedPool();
+    }
+  }
+
+  /** Selector threads of this client's connectors that are running, or that are not. */
+  private int connectorsSelectors(boolean running) {
+    int selectors = 0;
+    for (ClientConnector connector : connectors) {
+      if (connector.isRunning() == running) {
+        selectors += Math.max(1, connector.getSelectors());
+      }
+    }
+    return selectors;
+  }
+
+  /**
+   * Points this client's connectors that are not running at the shared scheduler, taking one use
+   * of it that {@link #stop()} gives back. Done on every {@link #start()}: the first one, and one
+   * after a stop, when the scheduler may have been stopped with its last user since.
+   */
+  private synchronized void attachSharedScheduler() {
+    if (!sharedSchedulerEnabled || sharedSchedulerAcquired) {
+      return;
+    }
+    Scheduler scheduler = sharedSchedulerForThisClient();
+    for (ClientConnector connector : connectors) {
+      if (!connector.isRunning()) {
+        connector.setScheduler(scheduler);
+      }
+    }
+  }
+
+  /** {@link #started} for callers that cannot declare a checked exception. */
+  private HttpClient startedOrFail(HttpClient client) {
+    try {
+      return started(client);
+    } catch (RuntimeException e) {
+      throw e;
+    } catch (Exception e) {
+      throw new IllegalStateException("Failed to start HTTP client " + client.getName(), e);
+    }
+  }
+
+  /** Every distinct protocol-variant client, in start order. */
+  private List<HttpClient> httpClients() {
+    List<HttpClient> clients = new ArrayList<>(5);
+    forEachHttpClient(clients::add);
+    return clients;
+  }
+
+  /** Whether {@link #stop()} was called: an evicted or finished client, not to be used again. */
+  public boolean isStopped() {
+    return stopped;
+  }
+
+  /**
+   * Marks this client stopped now, ahead of the {@link #stop()} an evicting thread hands to another
+   * thread. In between, the client is out of its thread's cache but its variants are still running:
+   * without the mark it would still read as usable, and a retry could start a variant on it that
+   * the coming stop might miss.
+   */
+  public synchronized void retire() {
+    stopped = true;
+  }
+
+  /**
+   * Records that an async exchange sent on this client waits to be collected. Collecting it may
+   * still need the client after the exchange left the wire - a GOAWAY retry, an HTTP/1.1 fallback,
+   * with the credentials installed when it was sent - so a held client is never evicted. Also
+   * taken while a response of this client is being processed: see {@link #processSampleResult}.
+   */
+  public void holdForCollection() {
+    collectionHolds.incrementAndGet();
+  }
+
+  /** Gives back one {@link #holdForCollection()}, once the exchange was collected or dropped. */
+  public void releaseFromCollection() {
+    collectionHolds.updateAndGet(holds -> holds > 0 ? holds - 1 : 0);
+  }
+
+  /** Whether an async exchange sent on this client still waits to be collected. */
+  public boolean isHeldForCollection() {
+    return collectionHolds.get() > 0;
+  }
+
+  /** Records that a sampler is about to use this client; see {@link #getIdleMillis()}. */
+  public void markUsed() {
+    lastUsedNanos = System.nanoTime();
+  }
+
+  /**
+   * Hands a response this client got to the sampler's result processing, and keeps the client
+   * from being evicted until that processing ends. It can follow a redirect or fetch a page's
+   * embedded resources from other origins, for longer than the eviction period, and each of those
+   * requests may sweep this thread's clients while the sample that used this one is still running.
+   * The same hold an uncollected async exchange takes keeps the sweep away from it, and the use is
+   * recorded again when the processing ends.
+   */
+  private HTTPSampleResult processSampleResult(HTTP2Sampler sampler, boolean areFollowingRedirect,
+                                               int depth, HTTPSampleResult result) {
+    holdForCollection();
+    try {
+      markUsed();
+      return sampler.resultProcessing(areFollowingRedirect, depth, result);
+    } finally {
+      releaseFromCollection();
+      markUsed();
+    }
+  }
+
+  /** How long ago a sampler last asked for this client, in milliseconds. */
+  public long getIdleMillis() {
+    return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - lastUsedNanos);
+  }
+
+  /**
+   * Whether any request is still queued or on the wire on any of this client's protocol variants.
+   * An idle-evicted client must have none: stopping it would abort an exchange that an async
+   * sampler has sent and not collected yet.
+   */
+  public boolean hasExchangesInFlight() {
+    for (HttpClient client : httpClients()) {
+      if (!client.isStarted()) {
+        continue;
+      }
+      for (Destination destination : client.getDestinations()) {
+        if (!(destination instanceof HttpDestination)) {
+          return true;
+        }
+        HttpDestination httpDestination = (HttpDestination) destination;
+        if (httpDestination.getQueuedRequestCount() > 0) {
+          return true;
+        }
+        ConnectionPool pool = httpDestination.getConnectionPool();
+        if (!(pool instanceof AbstractConnectionPool)) {
+          return true;
+        }
+        AbstractConnectionPool connectionPool = (AbstractConnectionPool) pool;
+        if (connectionPool.getActiveConnectionCount() > 0
+            || connectionPool.getPendingConnectionCount() > 0) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /** How many of this client's protocol variants are running; for diagnostics and tests. */
+  public int getStartedClientCount() {
+    int count = 0;
+    for (HttpClient client : httpClients()) {
+      if (client.isStarted()) {
+        count++;
+      }
+    }
+    return count;
   }
 
   /**
@@ -1367,10 +1627,11 @@ public class HTTP2JettyClient {
     lowLevelDebug("Retrying request with HTTP/1.1 only due to protocol_error");
     URL url = result.getURL();
 
-    clearContentDecoders(httpClientHttp1Only);
+    HttpClient http1Client = started(httpClientHttp1Only);
+    clearContentDecoders(http1Client);
 
     // Build a new request with the shared HTTP/1.1-only client (keeps auth config)
-    Request http11Request = httpClientHttp1Only.newRequest(url.toURI())
+    Request http11Request = http1Client.newRequest(url.toURI())
         .method(result.getHTTPMethod())
         .timeout(requestTimeout, TimeUnit.MILLISECONDS)
         .followRedirects(sampler.getAutoRedirects());
@@ -1381,7 +1642,7 @@ public class HTTP2JettyClient {
     }
     ensureHostHeader(http11Request, url);
 
-    configureContentDecodersAndCapture(httpClientHttp1Only, http11Request);
+    configureContentDecodersAndCapture(http1Client, http11Request);
 
     // Copy body if present
     setBody(http11Request, sampler, result, false);
@@ -1434,8 +1695,9 @@ public class HTTP2JettyClient {
 
   private Request buildHttp11FallbackRequest(Request originalRequest) {
     URI uri = originalRequest.getURI();
-    clearContentDecoders(httpClientHttp1Only);
-    Request http11Request = httpClientHttp1Only.newRequest(uri)
+    HttpClient http1Client = startedOrFail(httpClientHttp1Only);
+    clearContentDecoders(http1Client);
+    Request http11Request = http1Client.newRequest(uri)
         .method(originalRequest.getMethod())
         .timeout(requestTimeout, TimeUnit.MILLISECONDS)
         .followRedirects(originalRequest.isFollowRedirects());
@@ -1463,7 +1725,7 @@ public class HTTP2JettyClient {
     if (useKeepAlive instanceof Boolean) {
       JmeterRequestHeadersSupport.prepareFromSampler(http11Request, (Boolean) useKeepAlive);
     }
-    configureContentDecodersAndCapture(httpClientHttp1Only, http11Request);
+    configureContentDecodersAndCapture(http1Client, http11Request);
     copyBodyForRetry(originalRequest, http11Request, "HTTP/1.1 fallback");
     SslClientCertAliasSupport.copyFromRequest(originalRequest, http11Request);
     return http11Request;
@@ -1574,9 +1836,15 @@ public class HTTP2JettyClient {
     lowLevelDebug("Retrying request with H2C prior knowledge: method={}, URI={}",
         originalRequest.getMethod(), uri);
 
-    clearContentDecoders(httpClientH2cPrior);
+    HttpClient h2cClient;
+    try {
+      h2cClient = started(httpClientH2cPrior);
+    } catch (Exception e) {
+      throw new ExecutionException("Failed to start HTTP client", e);
+    }
+    clearContentDecoders(h2cClient);
 
-    Request h2cRequest = httpClientH2cPrior.newRequest(uri)
+    Request h2cRequest = h2cClient.newRequest(uri)
         .method(originalRequest.getMethod())
         .followRedirects(originalRequest.isFollowRedirects());
     if (requestTimeout > 0) {
@@ -1601,7 +1869,7 @@ public class HTTP2JettyClient {
       }
     }
     ensureHostHeader(h2cRequest, uri);
-    configureContentDecodersAndCapture(httpClientH2cPrior, h2cRequest);
+    configureContentDecodersAndCapture(h2cClient, h2cRequest);
     copyBodyForRetry(originalRequest, h2cRequest, "HTTP/2 cleartext fallback");
 
     ContentResponse response = h2cRequest.send();
@@ -1661,6 +1929,9 @@ public class HTTP2JettyClient {
    * one failure does not skip the rest, then restore the interrupt status for the caller.
    */
   public void stop() throws Exception {
+    synchronized (this) {
+      stopped = true;
+    }
     boolean interrupted = Thread.interrupted();
     Exception firstFailure = null;
     try {
@@ -1671,16 +1942,13 @@ public class HTTP2JettyClient {
       firstFailure = stopClient(httpClientHttp1Only, firstFailure);
       firstFailure = stopClient(httpClientH2cPrior, firstFailure);
       firstFailure = stopClient(httpClientH2cUpgrade, firstFailure);
+      releaseSharedResources();
       stopCompressionResources();
       // The buffer pool is dropped with this client, so there is nothing to reclaim by clearing it
       // - and clearing it would poison it for any I/O thread still finishing its shutdown. See
       // createByteBufferPool().
       if (heExecutorsRegistered) {
-        int remaining = HAPPY_EYEBALLS_CLIENTS.decrementAndGet();
-        if (remaining <= 0) {
-          HAPPY_EYEBALLS_CLIENTS.set(0);
-          shutdownHappyEyeballsExecutors();
-        }
+        unregisterHappyEyeballsUser();
         heExecutorsRegistered = false;
       }
       if (firstFailure != null) {
@@ -1694,8 +1962,27 @@ public class HTTP2JettyClient {
     }
   }
 
+  /**
+   * Gives back what this client took from the process-wide resources: the shared pool's selector
+   * threads (so the pool can shrink) and its use of the shared scheduler (stopped with its last
+   * user). Idempotent: {@link #stop()} may run more than once, and after a failed {@link #start()}.
+   */
+  private synchronized void releaseSharedResources() {
+    if (sharedPoolSelectorsHeld > 0) {
+      SHARED_POOL_SELECTORS.addAndGet(-sharedPoolSelectorsHeld);
+      resizeSharedPool();
+      sharedPoolSelectorsHeld = 0;
+    }
+    if (sharedSchedulerAcquired) {
+      releaseSharedScheduler();
+      sharedSchedulerAcquired = false;
+    }
+  }
+
   private static Exception stopClient(HttpClient client, Exception firstFailure) {
-    if (client == null || !client.isRunning()) {
+    // Not "!isRunning()": a client whose start threw is FAILED, which is not running either, and
+    // stop() is what moves it to STOPPED. Only a client stopped or stopping already is skipped.
+    if (client == null || client.isStopped() || client.isStopping()) {
       return firstFailure;
     }
     try {
@@ -1978,7 +2265,7 @@ public class HTTP2JettyClient {
     stampSampleEnd(result, listener);
 
     resetSamplerDataBeforeResultProcessing(result);
-    return sampler.resultProcessing(areFollowingRedirect, depth, result);
+    return processSampleResult(sampler, areFollowingRedirect, depth, result);
   }
 
   /**
@@ -2027,7 +2314,7 @@ public class HTTP2JettyClient {
     result.setEncodingAndType(contentType);
 
     resetSamplerDataBeforeResultProcessing(result);
-    return sampler.resultProcessing(areFollowingRedirect, depth, result);
+    return processSampleResult(sampler, areFollowingRedirect, depth, result);
   }
 
   /**
@@ -2080,7 +2367,7 @@ public class HTTP2JettyClient {
       }
 
       resetSamplerDataBeforeResultProcessing(result);
-      return sampler.resultProcessing(areFollowingRedirect, depth, result);
+      return processSampleResult(sampler, areFollowingRedirect, depth, result);
     } catch (ExecutionException e) {
       LOG.error("=== ExecutionException caught in sampleFromListener() ===");
       LOG.error("Exception type: {}", e.getClass().getName());
@@ -2112,7 +2399,7 @@ public class HTTP2JettyClient {
           listener.endHoldingQueueWaitAsIdle(result, collectedAtNanos,
               result.currentTimeInMillis());
           resetSamplerDataBeforeResultProcessing(result);
-          return sampler.resultProcessing(areFollowingRedirect, depth, result);
+          return processSampleResult(sampler, areFollowingRedirect, depth, result);
         } catch (Exception retryException) {
           LOG.error("Retry after GOAWAY failed", retryException);
           if (enableHttp1) {
@@ -3560,13 +3847,10 @@ public class HTTP2JettyClient {
   private Request cloneRequest(Request originalRequest, HttpClient client)
       throws ExecutionException {
     URI uri = originalRequest.getURI();
-    if (!client.isStarted()) {
-      try {
-        blockServiceLoaderDecoders(client);
-        client.start();
-      } catch (Exception e) {
-        throw new ExecutionException("Failed to start HTTP client", e);
-      }
+    try {
+      started(client);
+    } catch (Exception e) {
+      throw new ExecutionException("Failed to start HTTP client", e);
     }
     clearContentDecoders(client);
     Request request = client.newRequest(uri)
@@ -3822,11 +4106,14 @@ public class HTTP2JettyClient {
   private ClientConnector createClientConnector(String name) {
     ClientConnector connector = new ClientConnector();
     connectors.add(connector);
-    if (sharedThreadPoolEnabled) {
-      connector.setSelectors(-1);
-    } else {
-      connector.setSelectors(1); // Only one selector per thread in thread pool
-    }
+    // One selector per connector, shared pool or not. -1 let Jetty pick min(cores / 2,
+    // maxThreads / 16) selectors per connector - six on a 12-core machine, 30 per client - and
+    // each one holds a pool thread for the life of the connector, which exhausted the shared pool.
+    // A JMeter thread drives a handful of connections per origin; one selector serves them all.
+    connector.setSelectors(1);
+    // The shared scheduler is attached in start(), not here: a constructor that fails after this
+    // point (HTTP/3 support that cannot load, for one) hands the caller no client to stop, so a
+    // scheduler use taken here could never be given back.
     connector.setConnectBlocking(false);
     SslContextFactory.Client sslContextFactory = new JMeterJettySslContextFactory();
     connector.setSslContextFactory(sslContextFactory);
@@ -3851,6 +4138,25 @@ public class HTTP2JettyClient {
     return getSharedExecutor();
   }
 
+  /**
+   * Worker threads of the shared pool. {@code httpJettyClient.sharedMaxThreads} when set. Otherwise
+   * {@code maxThreads}, but only for a configuration that turned the shared pool on itself: before
+   * the shared pool became the default, that was what sized it. Otherwise 500. A {@code maxThreads}
+   * set for the pool of each client, the default before, keeps meaning that and never caps the one
+   * pool every JMeter thread shares.
+   */
+  private int resolveSharedPoolMaxThreads() {
+    if (BzmHttpPluginProperties.isDefined(SHARED_POOL_MAX_THREADS_PROPERTY)) {
+      return Integer.parseInt(BzmHttpPluginProperties.getPropDefault(
+          SHARED_POOL_MAX_THREADS_PROPERTY, String.valueOf(DEFAULT_SHARED_POOL_MAX_THREADS)));
+    }
+    if (maxThreadsConfigured
+        && BzmHttpPluginProperties.isDefined("httpJettyClient.sharedThreadPool")) {
+      return maxThreads;
+    }
+    return DEFAULT_SHARED_POOL_MAX_THREADS;
+  }
+
   private Executor createLocalThreadPool(String name) {
     QueuedThreadPool queuedThreadPool = new QueuedThreadPool(maxThreads);
     queuedThreadPool.setMinThreads(minThreads);
@@ -3865,11 +4171,18 @@ public class HTTP2JettyClient {
     synchronized (SHARED_POOL_LOCK) {
       if (sharedExecutor == null) {
         if (sharedMaxThreads <= 0) {
-          sharedMaxThreads = maxThreads;
+          sharedMaxThreads = sharedPoolMaxThreads;
         }
 
         sharedThreadPool = new QueuedThreadPool(sharedMaxThreads);
         sharedThreadPool.setMinThreads(minThreads);
+        // Selectors are accounted for by resizeSharedPool instead: the maximum grows and shrinks
+        // with the connectors running on the pool, so Jetty's fixed budget would only reject a
+        // connector the resize already made room for.
+        sharedThreadPool.setThreadPoolBudget(null);
+        // Process-wide and never stopped by a client: daemon threads, so an idle pool can never be
+        // what keeps a non-GUI JMeter from exiting.
+        sharedThreadPool.setDaemon(true);
 
         sharedThreadPool.setReservedThreads(-1); // Automatic
         sharedThreadPool.setIdleTimeout(10000); // 60 seconds to free a idle thread
@@ -3892,8 +4205,8 @@ public class HTTP2JettyClient {
         sharedMinThreads = minThreads;
         sharedExecutor = sharedThreadPool;
       } else if (sharedThreadPool != null
-          && (sharedMaxThreads != maxThreads || sharedMinThreads != minThreads)) {
-        int requestedMaxThreads = maxThreads;
+          && (sharedMaxThreads != sharedPoolMaxThreads || sharedMinThreads != minThreads)) {
+        int requestedMaxThreads = sharedPoolMaxThreads;
         int requestedMinThreads = minThreads;
         if (requestedMaxThreads > sharedMaxThreads || requestedMinThreads > sharedMinThreads) {
           int newMaxThreads = Math.max(sharedMaxThreads, requestedMaxThreads);
@@ -3901,10 +4214,10 @@ public class HTTP2JettyClient {
           if (newMinThreads > newMaxThreads) {
             newMaxThreads = newMinThreads;
           }
-          sharedThreadPool.setMaxThreads(newMaxThreads);
-          sharedThreadPool.setMinThreads(newMinThreads);
           sharedMaxThreads = newMaxThreads;
           sharedMinThreads = newMinThreads;
+          resizeSharedPool();
+          sharedThreadPool.setMinThreads(newMinThreads);
           lowLevelDebug("Shared thread pool resized to min={}, max={} (requested min={}, max={})",
               sharedMinThreads, sharedMaxThreads, requestedMinThreads, requestedMaxThreads);
         } else {
@@ -3914,6 +4227,131 @@ public class HTTP2JettyClient {
         }
       }
       return sharedExecutor;
+    }
+  }
+
+  /**
+   * Sizes the shared pool to {@code sharedMaxThreads} worker threads on top of the selector threads
+   * the running connectors hold. Threads are still created on demand and reclaimed when idle; this
+   * only moves the ceiling, so the workers a test needs are never crowded out by selectors.
+   *
+   * <p>The selector count is read under the lock, not passed in: clients update it concurrently,
+   * and a count read before the lock could be applied after a newer one and leave a ceiling that no
+   * longer covers the running selectors.
+   */
+  private static void resizeSharedPool() {
+    synchronized (SHARED_POOL_LOCK) {
+      QueuedThreadPool pool = sharedThreadPool;
+      if (pool == null || sharedMaxThreads <= 0) {
+        return;
+      }
+      int max = sharedMaxThreads + Math.max(0, SHARED_POOL_SELECTORS.get());
+      if (max < pool.getMinThreads()) {
+        max = pool.getMinThreads();
+      }
+      if (pool.getMaxThreads() != max) {
+        pool.setMaxThreads(max);
+      }
+    }
+  }
+
+  /**
+   * The process-wide scheduler, taken once per client: every connector of this client uses it, and
+   * {@link #releaseSharedResources} gives it back once.
+   */
+  private synchronized Scheduler sharedSchedulerForThisClient() {
+    if (!sharedSchedulerAcquired) {
+      sharedSchedulerAcquired = true;
+      return acquireSharedScheduler();
+    }
+    synchronized (SHARED_SCHEDULER_LOCK) {
+      return sharedScheduler;
+    }
+  }
+
+  /**
+   * Jetty's timers (connect, idle and request timeouts) only schedule work, they never run it, so
+   * one scheduler serves every client. Without it each {@link HttpClient} starts its own non-daemon
+   * scheduler thread - five per client. Started before any connector gets it, so the connectors and
+   * clients treat it as an unmanaged bean and stopping them never stops it; it is stopped with its
+   * last user instead.
+   */
+  private static Scheduler acquireSharedScheduler() {
+    synchronized (SHARED_SCHEDULER_LOCK) {
+      if (sharedScheduler == null) {
+        ScheduledExecutorScheduler scheduler =
+            new ScheduledExecutorScheduler(SHARED_SCHEDULER_NAME, true);
+        try {
+          scheduler.start();
+        } catch (Exception e) {
+          throw new IllegalStateException("Failed to start the shared HTTP client scheduler", e);
+        }
+        sharedScheduler = scheduler;
+      }
+      sharedSchedulerUsers++;
+      return sharedScheduler;
+    }
+  }
+
+  private static void releaseSharedScheduler() {
+    ScheduledExecutorScheduler toStop = null;
+    synchronized (SHARED_SCHEDULER_LOCK) {
+      if (sharedSchedulerUsers > 0) {
+        sharedSchedulerUsers--;
+      }
+      if (sharedSchedulerUsers == 0 && sharedScheduler != null) {
+        toStop = sharedScheduler;
+        sharedScheduler = null;
+      }
+    }
+    if (toStop != null) {
+      try {
+        toStop.stop();
+      } catch (Exception e) {
+        LOG.debug("Error stopping the shared HTTP client scheduler", e);
+      }
+    }
+  }
+
+  /** For tests: live clients holding the shared scheduler. */
+  static int getSharedSchedulerUsers() {
+    synchronized (SHARED_SCHEDULER_LOCK) {
+      return sharedSchedulerUsers;
+    }
+  }
+
+  /** For tests: selector threads the running connectors hold on the shared pool. */
+  static int getSharedPoolSelectors() {
+    return SHARED_POOL_SELECTORS.get();
+  }
+
+  /** For tests: the shared pool's ceiling, or -1 while there is no shared pool. */
+  static int getSharedPoolMaxThreads() {
+    synchronized (SHARED_POOL_LOCK) {
+      QueuedThreadPool pool = sharedThreadPool;
+      return pool == null ? -1 : pool.getMaxThreads();
+    }
+  }
+
+  /**
+   * For tests: forgets the shared pool, so the next client builds a fresh one with the worker
+   * threads configured then. The pool only ever grows, so a test asking for a small pool would
+   * otherwise get whatever an earlier test sized it to. Not stopped: clients other tests left
+   * running still use it, and its threads are daemon threads reclaimed when idle.
+   */
+  static void detachSharedThreadPool() {
+    synchronized (SHARED_POOL_LOCK) {
+      sharedThreadPool = null;
+      sharedExecutor = null;
+      sharedMaxThreads = -1;
+      sharedMinThreads = -1;
+    }
+  }
+
+  /** For tests: the worker threads the shared pool keeps on top of the selectors. */
+  static int getSharedPoolWorkerThreads() {
+    synchronized (SHARED_POOL_LOCK) {
+      return sharedMaxThreads;
     }
   }
 
@@ -4006,17 +4444,55 @@ public class HTTP2JettyClient {
     }
   }
 
-  private static void shutdownHappyEyeballsExecutors() {
-    ScheduledExecutorService scheduler;
-    ExecutorService executor;
+  /**
+   * Counts a client as a user of the Happy Eyeballs executors, creating them if needed. The check
+   * and the count happen under the same lock as the last user's detach in
+   * {@link #unregisterHappyEyeballsUser()}: done apart, a client could find the executors still
+   * there, a stopping client could then see zero users and shut them down, and the new client's
+   * first HTTP/3 race would fail on a missing or shut-down executor. Clients are stopped mid-run on
+   * the eviction reaper while other threads build new ones, so the two do meet.
+   */
+  private static void registerHappyEyeballsUser() {
     synchronized (HAPPY_EYEBALLS_LOCK) {
-      scheduler = happyEyeballsScheduler;
-      executor = happyEyeballsExecutor;
-      happyEyeballsScheduler = null;
-      happyEyeballsExecutor = null;
+      ensureHappyEyeballsExecutors();
+      HAPPY_EYEBALLS_CLIENTS.incrementAndGet();
+    }
+  }
+
+  /**
+   * Gives back a client's use of the Happy Eyeballs executors. The last user detaches them under
+   * the lock and shuts them down outside it, since the shutdown waits for running tasks; a client
+   * registering meanwhile creates fresh ones.
+   */
+  private static void unregisterHappyEyeballsUser() {
+    ScheduledExecutorService scheduler = null;
+    ExecutorService executor = null;
+    synchronized (HAPPY_EYEBALLS_LOCK) {
+      if (HAPPY_EYEBALLS_CLIENTS.decrementAndGet() <= 0) {
+        HAPPY_EYEBALLS_CLIENTS.set(0);
+        scheduler = happyEyeballsScheduler;
+        executor = happyEyeballsExecutor;
+        happyEyeballsScheduler = null;
+        happyEyeballsExecutor = null;
+      }
     }
     shutdownExecutor(scheduler);
     shutdownExecutor(executor);
+  }
+
+  /** For tests: clients counted as users of the Happy Eyeballs executors. */
+  static int getHappyEyeballsUsers() {
+    synchronized (HAPPY_EYEBALLS_LOCK) {
+      return HAPPY_EYEBALLS_CLIENTS.get();
+    }
+  }
+
+  /** For tests: whether both Happy Eyeballs executors are there and accept work. */
+  static boolean happyEyeballsExecutorsAvailable() {
+    synchronized (HAPPY_EYEBALLS_LOCK) {
+      return happyEyeballsScheduler != null && !happyEyeballsScheduler.isShutdown()
+          && happyEyeballsExecutor != null && !happyEyeballsExecutor.isShutdown();
+    }
   }
 
   private static void shutdownExecutor(ExecutorService executor) {
@@ -4181,6 +4657,7 @@ public class HTTP2JettyClient {
       throws URISyntaxException, IllegalArgumentException {
     URL url = result.getURL();
     URI uri = url.toURI();
+    startedOrFail(client);
     clearContentDecoders(client);
     Request request = client.newRequest(uri);
     if (client == httpClientH2cPrior) {

@@ -7,8 +7,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
+import org.apache.jmeter.util.JMeterUtils;
 import org.eclipse.jetty.client.ContentDecoder;
 import org.eclipse.jetty.client.HttpClient;
+import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -23,10 +25,28 @@ import org.junit.Test;
 public class ZstandardCleanerThreadsTest {
 
   private static final int COUNT = 10;
+  private static final String LAZY_CLIENT_START = "httpJettyClient.lazyClientStart";
+  private static String savedLazyClientStart;
 
+  /**
+   * Every protocol variant has to be running for these to mean anything: with the default lazy
+   * start, {@code start()} starts none of them and there would be nothing to observe. Eager start
+   * runs each variant through the same routine a request uses on first use.
+   */
   @BeforeClass
   public static void setupClass() {
     JMeterTestUtils.setupJmeterEnv();
+    savedLazyClientStart = JMeterUtils.getProperty(LAZY_CLIENT_START);
+    JMeterUtils.setProperty(LAZY_CLIENT_START, "false");
+  }
+
+  @AfterClass
+  public static void tearDownClass() {
+    if (savedLazyClientStart == null) {
+      JMeterUtils.getJMeterProperties().remove(LAZY_CLIENT_START);
+    } else {
+      JMeterUtils.setProperty(LAZY_CLIENT_START, savedLazyClientStart);
+    }
   }
 
   @Test
