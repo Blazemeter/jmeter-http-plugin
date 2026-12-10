@@ -230,3 +230,4 @@ buildNumber.properties
 # Directories used in gitlab environment
 .m2
 .jmeter
+/.agent
